@@ -23,7 +23,7 @@ against either authentication mode; see `docs/REVIEW-VERIFICATION.md`.
 
 | ID | Requirement |
 |---|---|
-| **KC-TRN-01** | Every request body is one-shot. Once transmission begins, OkHttp must not replay it after a lost response, retry response or redirect. This covers JSON/XML updates, query POSTs (including every store mutation), token and logout bodies, creation bodies and multipart uploads. Query text is not classified for retry safety. After an ambiguous failure, inspect server state before explicitly retrying. |
+| **KC-TRN-01** | Every request body is one-shot. Once transmission begins, OkHttp must not replay it after a lost response, retry response or redirect. This covers JSON/XML updates, query POSTs (including every store mutation), token and logout bodies, creation bodies and multipart uploads. Resource GET requests carrying a query also execute at most once: a per-invocation network guard rejects any second transmission attempt with an IOException, including retry/redirect/authentication follow-ups. Query text is not classified for retry safety, including empty or read-only text. Ordinary resource reads without a query retain their supplied transport behavior. After an ambiguous failure, inspect server state before explicitly retrying. |
 | **KC-AUTH-01** | `POST /token` sends a JSON body with exactly `username` and `password`. `grant_type` is not part of `TokenRequest` and is not sent. |
 | **KC-AUTH-02** | The token response is Keycloak's, so its fields are **snake_case**: `access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`, `scope`. The client retains `access_token`, `expires_in` and `refresh_token`; unrelated response fields are ignored. |
 | **KC-AUTH-03** | Only `access_token` is always present, so every other field is optional. Measured: `auth.mode=none` answers `access_token`, `token_type`, `sub`, `preferred_username` — no `expires_in`, no `refresh_token`; Keycloak answers `access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`, `scope`, `session_state`, `not-before-policy` — no `sub`, no `preferred_username`. Neither mode is a subset of the other, so a required field in either place makes the client unusable in the other. A token without `expires_in` is treated as non-expiring; one without `refresh_token` is renewed by re-authenticating. |
@@ -71,7 +71,7 @@ the path for reads, writes, deletes and `HEAD` alike.
 | **KC-RES-09** | `DELETE /{database}/{resource}` removes the resource, or the `nodeId` subtree, under the same `If-Match` precondition. |
 | **KC-RES-10** | Selecting more than one revision wraps the body as `{"sirix":[{"revisionNumber":…,"revision":…}]}`. `revisionTimestamp` is **not** emitted inside that envelope, so it is optional on the client type. A range resolving to one revision returns the bare document. `readRevisions` resolves timestamp bounds through the server context, pins the resulting integer range, and wraps single-revision data with its resolved number; document field names never determine the response shape. |
 | **KC-RES-11** | A paginated read returns a bare array for the first page (`startNodeKey` absent or `0`) and `{"value":[…]}` once `startNodeKey` is greater than 0. Both shapes decode to a list of records. `readRecordPage` requests full metadata so `values()` preserves empty objects and arrays. |
-| **KC-RES-12** | `GET /{database}/{resource}?query=…` runs a resource-scoped query with `startResultSeqIndex`/`endResultSeqIndex`. |
+| **KC-RES-12** | `GET /{database}/{resource}?query=…` runs a resource-scoped query with `startResultSeqIndex`/`endResultSeqIndex`. Such queries can commit updates; both Resource.query and direct ReadOptions.query calls use the same replay prevention without changing the GET method or selectors. |
 
 ## 5. Versioning endpoints
 
@@ -121,6 +121,14 @@ XML database.
 | **KC-STO-04** | `findMany` searches the selected revision, including timestamp selectors, using the resource context plus the configured root path. Stored matches arrive inside revision-result wrappers; `findMany` removes exactly one wrapper to return each record. Generic query APIs preserve their original results. |
 | **KC-STO-05** | Both subtree-history helpers include the first state and subsequent value changes, excluding unchanged states even when `hashType=NONE` yields zero hashes. |
 
+Resource query GETs use automatic commits in the server's
+[query handler](https://github.com/sirixdb/sirix/blob/4bd039a7efa4e8ae5b22c83843afae1cced4a6ed/bundles/sirix-rest-api/src/main/kotlin/io/sirix/rest/crud/AbstractGetHandler.kt#L130).
+OkHttp's [retry and follow-up interceptor](https://github.com/lysine-dev/okhttp/blob/parent-5.5.1/okhttp/src/commonJvmAndroid/kotlin/okhttp3/internal/http/RetryAndFollowUpInterceptor.kt)
+can repeat bodyless requests, including response-driven retries independent of
+the connection-retry option. The SDK's resource-query network guard therefore
+applies before any second query transmission, rather than relying on that option
+or rewriting server responses.
+
 The stored-result wrapper follows [JsonDBSerializer](https://github.com/sirixdb/sirix/blob/4bd039a7efa4e8ae5b22c83843afae1cced4a6ed/bundles/sirix-query/src/main/java/io/sirix/query/JsonDBSerializer.java#L140).
 Computed query values remain unwrapped by the serializer. The conditional name
 and value fields follow [JsonDiffSerializer](https://github.com/sirixdb/sirix/blob/4bd039a7efa4e8ae5b22c83843afae1cced4a6ed/bundles/sirix-core/src/main/java/io/sirix/diff/JsonDiffSerializer.java#L246).
@@ -139,7 +147,7 @@ those scenarios ran or exhaust every edge case.
 
 | Requirement | Contract test | Integration test |
 | --- | --- | --- |
-| KC-TRN-01 | resourceUpdatesDoNotReplay, queryPostsDoNotReplay, storeMutationsDoNotReplay, siblingBodiesDoNotReplay | — |
+| KC-TRN-01 | resourceUpdatesDoNotReplay, queryPostsDoNotReplay, resourceQueryGetsDoNotReplay, queryGetHelpersDoNotReplay, resourceQueryGetFollowUpsDoNotReplay, storeMutationsDoNotReplay, siblingBodiesDoNotReplay | — |
 | KC-AUTH-01 | tokenRequestBody, hostNormalisation, emptyHostMessage | authenticatedSession |
 | KC-AUTH-02 | tokenResponseIsSnakeCase | authenticatedSession |
 | KC-AUTH-03 | tokenResponseWithoutKeycloakFields, tokenWithoutExpiryIsNotRenewed, expiredTokenWithoutRefreshTokenReauthenticates | authenticatedSession |
@@ -161,7 +169,7 @@ those scenarios ran or exhaust every edge case.
 | KC-RES-01 | createResource, createResourceWithOptions, writesReturnTheServerBody | — |
 | KC-RES-02 | headPathIncludesDatabase, headOfXmlResource, resourceExists, resourceDoesNotExist, headCoordinates | existence |
 | KC-RES-03 | negativeEtag, quotedEtag, absentEtag, emptyEtag, missingResourceOnHead | nodeHashes |
-| KC-RES-04 | readParameters, readWithoutParameters, readSingleRevision, readRevisionRange, readTimestampRange, noParametersMeansNoQueryString | plainRead |
+| KC-RES-04 | readParameters, readWithoutParameters, readSingleRevision, readRevisionRange, readTimestampRange, noParametersMeansNoQueryString, ordinaryReadsRetainTransportBehavior | plainRead |
 | KC-RES-05 | paginationCursorIsStartNodeKey | paginationAdvances, legacyCursorNameIsRejected |
 | KC-RES-06 | metadataParameter | metadataModes |
 | KC-RES-07 | updatePathAndPrecondition, insertionModes, jsonHasNoReplaceMode, xmlAcceptsReplaceMode, updateCommitMetadata, updateWithoutPrecondition, clientLevelOptionalHeaders | updateWithPrecondition, commitMetadata |
@@ -169,7 +177,7 @@ those scenarios ran or exhaust every edge case.
 | KC-RES-09 | deleteSubtree, deleteResource, deleteCoordinates, clientLevelOptionalHeaders | deletes |
 | KC-RES-10 | multiRevisionEnvelope, singleRevisionRanges, timestampRangesResolveToSingleRevision, resolvedMultiRevisionRanges, invalidRevisionRanges, historyHelpersDecode | multiRevisionRead, singleRevisionRanges, storeHistoryHelpers |
 | KC-RES-11 | paginatedShapes, recordPageCursor, recordPageValues, recordPageEdges, recordPageContainers | paginationAdvances, pagingVisitsEveryRecordOnce, pagingPreservesContainers |
-| KC-RES-12 | resourceScopedQuery, nestedRoot | — |
+| KC-RES-12 | resourceScopedQuery, nestedRoot, resourceQueryGuardIsPerInvocation | — |
 | KC-HIS-01 | historyAcceptHeader | xmlHistory |
 | KC-HIS-02 | historyItemFields | history |
 | KC-HIS-03 | historyPagination, historyRangeNeedsBothBounds | history |

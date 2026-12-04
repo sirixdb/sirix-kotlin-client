@@ -189,3 +189,54 @@ updates, numeric/timestamp/mixed revision ranges and envelope-like user data.
 JUnit evidence is under `build/test-results/test` and the HTML report under
 `build/reports/tests/test`. The live SirixDB scenarios have been compiled but
 not executed in this round; publication remains outstanding.
+
+## Follow-up review: resource query GET replay
+
+R21 extends replay prevention to the shared readResource boundary whenever
+ReadOptions.query is present. The GET method, URL parameters, credentials and
+raw response behavior are retained. The per-call network guard prevents a
+second query transmission after lost responses, retry responses, redirects or
+authentication challenges; refusal is an IOException. It does not parse query
+text, rewrite responses, or reuse guard state across explicit invocations.
+The supplied client's other settings are retained by its builder. Non-query
+reads continue using that original client.
+
+The regression checks JSON/XML Resource.query and direct ReadOptions.query,
+read-only/empty query text, store query/history helpers and timestamp-coordinate
+queries. It counts server executions after a lost response. Separate cases
+exercise 408/503, 301/302/303/307/308 and a configured 401 authenticator, observing
+one request each. Ordinary-read controls require two requests and a successful
+result for recovery, retry and redirect cases. Two explicit query invocations
+must both succeed. Existing request-body/revert replay checks are retained.
+
+The focused check for this round selects these transport regressions and the
+ordinary resource-query/read caller scenarios. The requirement table retains
+its earlier entries and adds these named regressions. PIT and publication
+configuration remain unchanged; no release or timed benchmark is performed.
+
+R21 result (2026-12-04): all 26 selected contract tests passed,
+with 0 failures, 0 errors and 0 skips. Eleven query-GET lost-response
+caller/input combinations each produced one server execution. Sixteen
+retry/redirect/authentication follow-up combinations each produced one request.
+The four ordinary-read controls each recovered with two requests and a
+successful result, and both explicit query invocations succeeded. Existing
+request-body and revert replay tests also passed.
+
+```bash
+./gradlew --no-daemon test \
+  --tests '*WireContractTest$MutationTransport' \
+  --tests '*WireContractTest$Versioning.revert*' \
+  --tests '*WireContractTest$ResourceEndpoints.read*' \
+  --tests '*WireContractTest$ResourceEndpoints.resourceScopedQuery' \
+  --tests '*WireContractTest$ResourceEndpoints.timestampRangesResolveToSingleRevision' \
+  --tests '*WireContractTest$ResourceEndpoints.resolvedMultiRevisionRanges' \
+  --tests '*WireContractTest$Store.findManyUsesRevisionContext' \
+  --tests '*WireContractTest$Store.historyHelpersDecode' \
+  --tests '*WireContractTest$StoreOperations.recordQueriesDecode' \
+  --tests '*WireContractTest$StoreOperations.revisionQueriesDecode' \
+  --tests '*WireContractTest$Server.queryBodyWithOptionalFields'
+```
+
+JUnit evidence is under `build/test-results/test` and the HTML report under
+`build/reports/tests/test`. No full test/lint suite, live-server run, release
+publication or timed benchmark ran in this round.

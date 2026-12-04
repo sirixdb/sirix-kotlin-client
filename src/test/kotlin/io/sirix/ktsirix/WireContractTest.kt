@@ -1212,7 +1212,7 @@ class WireContractTest {
                 }
                 assertThat(sent.method).isEqualTo(method)
                 assertThat(sent.url.encodedPath).isEqualTo(path)
-                assertThat(sent.bodyAsString().isNotEmpty()).isEqualTo(method != "PUT" || path != "/$DB")
+                assertThat(sent.bodyAsString().isNotEmpty()).isEqualTo(method == "POST" || method == "PUT" && path != "/$DB")
             }
         }
 
@@ -1258,6 +1258,127 @@ class WireContractTest {
                     { sirix, _ -> sirix.queryWithPlan(query) },
                 )
             actions.forEach { assertSingleCommitAfterLostResponse("POST", "/", it) }
+        }
+
+        @Test
+        @DisplayName("KC-TRN-01: resource query GETs execute once after a lost response")
+        fun resourceQueryGetsDoNotReplay() {
+            for (type in listOf(DbType.JSON, DbType.XML)) {
+                val query =
+                    if (type == DbType.JSON) {
+                        "append json {\"a\":1} into jn:doc('$DB','$RES')"
+                    } else {
+                        "insert node <a/> into xn:doc('$DB','$RES')"
+                    }
+                assertSingleCommitAfterLostResponse("GET", "/$DB/$RES") { sirix, _ ->
+                    sirix.database(DB, type).getResource(RES).query(
+                        query,
+                        nodeId = 2L,
+                        revision = Revision.of(1),
+                        startResultSeqIndex = 0,
+                        endResultSeqIndex = 9,
+                    )
+                }
+                assertSingleCommitAfterLostResponse("GET", "/$DB/$RES") { _, api ->
+                    api.readResource(DB, type, RES, ReadOptions(query = query), "token")
+                }
+            }
+            for (query in listOf("", "1")) {
+                assertSingleCommitAfterLostResponse("GET", "/$DB/$RES") { _, api ->
+                    api.readResource(DB, DbType.JSON, RES, ReadOptions(query = query), null)
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("KC-TRN-01: store and revision-resolution query GETs execute once after a lost response")
+        fun queryGetHelpersDoNotReplay() {
+            val actions: List<(Sirix, ApiClient) -> Unit> =
+                listOf(
+                    { sirix, _ -> sirix.database(DB, DbType.JSON).getJsonStore(RES).findMany("{}") },
+                    { sirix, _ -> sirix.database(DB, DbType.JSON).getJsonStore(RES).historyEmbed(2L) },
+                    { sirix, _ -> sirix.database(DB, DbType.JSON).getJsonStore(RES).historyRevision(2L) },
+                    { sirix, _ -> sirix.database(DB, DbType.JSON).getJsonStore(RES).historySubtreeRevision(2L) },
+                    { sirix, _ ->
+                        sirix.database(DB, DbType.JSON).getResource(RES).readRevisions(
+                            Revision.at(Instant.parse(TIMESTAMP)),
+                            Revision.at(Instant.parse(TIMESTAMP)),
+                        )
+                    },
+                )
+            actions.forEach { assertSingleCommitAfterLostResponse("GET", "/$DB/$RES", it) }
+        }
+
+        @Test
+        @DisplayName("KC-TRN-01: resource query GET follow-ups never transmit a second request")
+        fun resourceQueryGetFollowUpsDoNotReplay() {
+            for (status in listOf(408, 503, 301, 302, 303, 307, 308, 401)) {
+                for (direct in listOf(false, true)) {
+                    MockWebServer().use { remote ->
+                        remote.start()
+                        remote.enqueue(
+                            MockResponse
+                                .Builder()
+                                .code(status)
+                                .addHeader("Retry-After", "0")
+                                .addHeader("Location", remote.url("/$DB/$RES?query=follow-up"))
+                                .build(),
+                        )
+                        remote.enqueue(json("""{"rest":[]}"""))
+                        val http =
+                            retryingHttp()
+                                .newBuilder()
+                                .authenticator { _, response ->
+                                    response.request.newBuilder().header("Authorization", "Bearer renewed").build()
+                                }.build()
+                        val api = SyncClient(remote.url("/").toString(), http)
+                        val sirix = Sirix(api, AuthenticationManager.anonymous())
+                        assertThrows(IOException::class.java) {
+                            if (direct) {
+                                api.readResource(DB, DbType.JSON, RES, ReadOptions(query = "append json 1 into \$\$"), null)
+                            } else {
+                                sirix.database(DB, DbType.JSON).getResource(RES).query("append json 1 into \$\$")
+                            }
+                        }
+                        assertThat(remote.requestCount).isEqualTo(1)
+                    }
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("KC-RES-04: ordinary resource GETs retain recovery and follow-up behavior")
+        fun ordinaryReadsRetainTransportBehavior() {
+            val responses =
+                listOf(
+                    MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build(),
+                    MockResponse.Builder().code(408).build(),
+                    MockResponse.Builder().code(503).addHeader("Retry-After", "0").build(),
+                    MockResponse.Builder().code(307).addHeader("Location", "/$DB/$RES").build(),
+                )
+            for (response in responses) {
+                MockWebServer().use { remote ->
+                    remote.start()
+                    remote.enqueue(response)
+                    remote.enqueue(json("[]"))
+                    val host = remote.url("/").newBuilder().host("mutation.test").build().toString()
+                    val sirix = Sirix.connectAnonymously(host, retryingHttp())
+                    assertThat(sirix.database(DB, DbType.JSON).getResource(RES).read()).isEqualTo("[]")
+                    assertThat(remote.requestCount).isEqualTo(2)
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("KC-RES-12: resource query guards reset for each explicit invocation")
+        fun resourceQueryGuardIsPerInvocation() {
+            server.enqueue(json("""{"rest":[1]}"""))
+            server.enqueue(json("""{"rest":[2]}"""))
+            val resource = resource()
+            assertThat(resource.query("1")).isEqualTo("""{"rest":[1]}""")
+            assertThat(resource.query("2")).isEqualTo("""{"rest":[2]}""")
+            assertThat(nextRequest().url.queryParameter("query")).isEqualTo("1")
+            assertThat(nextRequest().url.queryParameter("query")).isEqualTo("2")
         }
 
         @Test

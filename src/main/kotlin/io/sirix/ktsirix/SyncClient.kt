@@ -15,6 +15,8 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.BufferedSink
+import java.net.ProtocolException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The blocking [ApiClient], built on OkHttp.
@@ -278,7 +280,19 @@ public class SyncClient(
                 .header(ACCEPT, dbType.mediaType)
                 .authorize(accessToken)
                 .build()
-        return execute(request, "read of '$dbName/$resourceName'")
+        val transport =
+            if (options.query == null) {
+                httpClient
+            } else {
+                val sent = AtomicBoolean()
+                httpClient
+                    .newBuilder()
+                    .addNetworkInterceptor { chain ->
+                        if (sent.getAndSet(true)) throw ProtocolException("Refusing to replay a resource query")
+                        chain.proceed(chain.request())
+                    }.build()
+            }
+        return execute(request, "read of '$dbName/$resourceName'", transport)
     }
 
     override fun updateResource(
@@ -496,10 +510,11 @@ public class SyncClient(
     private fun execute(
         request: Request,
         operation: String,
+        transport: OkHttpClient = httpClient,
     ): String? {
         val outbound =
             request.body?.let { request.newBuilder().method(request.method, it.oneShot()).build() } ?: request
-        return httpClient.newCall(outbound).execute().use { response ->
+        return transport.newCall(outbound).execute().use { response ->
             val body = response.body.string()
             failIfUnsuccessful(response, operation, body)
             body.takeIf { it.isNotEmpty() }
