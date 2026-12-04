@@ -164,7 +164,7 @@ public class Resource(
                 nextTopLevelNodes = nextTopLevelNodes,
                 startNodeKey = startNodeKey,
                 revision = revision,
-                metadataType = MetadataType.KEY,
+                metadataType = MetadataType.ALL,
             ).map { mapper.treeToValue(it, MetadataNode::class.java) }
 
         // A short page is the last one. A full page may or may not be, and the
@@ -301,6 +301,12 @@ public class Resource(
     }
 
     // ------------------------------------------------------- versioning ---
+
+    public fun revert(
+        targetRevision: Int,
+        expectedHead: Int? = null,
+        message: String? = null,
+    ): RevertResult = client.revert(dbName, resourceName, targetRevision, expectedHead, message, token())
 
     /**
      * `GET /{database}/{resource}/history` — newest revision first (KC-HIS-01).

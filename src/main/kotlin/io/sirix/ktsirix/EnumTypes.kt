@@ -25,8 +25,7 @@ public enum class DbType(
         @JsonCreator
         @JvmStatic
         public fun fromWire(value: String): DbType =
-            entries.firstOrNull { it.wireName.equals(value, ignoreCase = true) }
-                ?: entries.firstOrNull { it.mediaType.equals(value, ignoreCase = true) }
+            entries.firstOrNull { it.wireName == value }
                 ?: throw IllegalArgumentException("Unknown database type: '$value'")
     }
 }
@@ -75,7 +74,7 @@ public enum class InsertPosition(
         @JsonCreator
         @JvmStatic
         public fun fromWire(value: String): InsertPosition =
-            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) }
+            entries.firstOrNull { it.wireValue == value }
                 ?: throw IllegalArgumentException("Unknown insert position: '$value'")
     }
 }
@@ -85,8 +84,7 @@ public enum class InsertPosition(
  *
  * A current server emits [OBJECT], [ARRAY], the fused `OBJECT_NAMED_*` members
  * and the four `*_VALUE` kinds. The legacy `OBJECT_KEY` and `OBJECT_*_VALUE`
- * kinds are still declared in `openapi.yaml`, so they are modelled too, and an
- * unrecognised kind decodes to [UNKNOWN] rather than failing the response.
+ * kinds are still declared in `openapi.yaml`, so they are modelled too.
  */
 public enum class NodeType {
     OBJECT,
@@ -108,16 +106,12 @@ public enum class NodeType {
     OBJECT_NUMBER_VALUE,
     OBJECT_BOOLEAN_VALUE,
     OBJECT_NULL_VALUE,
-
-    /** A kind this client release does not know. */
-    UNKNOWN,
     ;
 
     public companion object {
         @JsonCreator
         @JvmStatic
-        public fun fromWire(value: String): NodeType =
-            entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: UNKNOWN
+        public fun fromWire(value: String): NodeType = valueOf(value)
     }
 }
 
@@ -139,7 +133,7 @@ public enum class DataType(
         @JsonCreator
         @JvmStatic
         public fun fromWire(value: String): DataType =
-            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) }
+            entries.firstOrNull { it.wireValue == value }
                 ?: throw IllegalArgumentException("Unknown diff data type: '$value'")
     }
 }

@@ -345,6 +345,33 @@ public class SyncClient(
 
     // ------------------------------------------------------- versioning ---
 
+    override fun revert(
+        dbName: String,
+        resourceName: String,
+        targetRevision: Int,
+        expectedHead: Int?,
+        message: String?,
+        accessToken: String?,
+    ): RevertResult {
+        require(targetRevision >= 1) { "targetRevision must be at least 1, was $targetRevision" }
+        require(expectedHead == null || expectedHead >= 1) { "expectedHead must be at least 1, was $expectedHead" }
+        val body =
+            buildMap {
+                put("targetRevision", targetRevision)
+                expectedHead?.let { put("expectedHead", it) }
+                message?.let { put("message", it) }
+            }
+        val request =
+            Request
+                .Builder()
+                .url(resourceUrl(dbName, resourceName).newBuilder().addPathSegment("revert").build())
+                .post(jsonBody(body))
+                .header(ACCEPT, JSON_MEDIA_TYPE)
+                .authorize(accessToken)
+                .build()
+        return decode(execute(request, "revert of '$dbName/$resourceName'"), "revert of '$dbName/$resourceName'", jacksonType())
+    }
+
     override fun history(
         dbName: String,
         resourceName: String,

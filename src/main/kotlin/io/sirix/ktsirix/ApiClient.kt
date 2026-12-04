@@ -152,6 +152,15 @@ public interface ApiClient {
 
     // ------------------------------------------------------- versioning ---
 
+    public fun revert(
+        dbName: String,
+        resourceName: String,
+        targetRevision: Int,
+        expectedHead: Int?,
+        message: String?,
+        accessToken: String?,
+    ): RevertResult
+
     /** `GET /{database}/{resource}/history` (KC-HIS-01, KC-HIS-03). */
     public fun history(
         dbName: String,

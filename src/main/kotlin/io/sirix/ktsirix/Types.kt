@@ -28,6 +28,11 @@ public data class ResourceList(
 
 // --------------------------------------------------------------- versioning ---
 
+public data class RevertResult(
+    val revision: Int,
+    val previousHead: Int,
+)
+
 /**
  * One revision of a resource, as reported by `GET /{database}/{resource}/history`.
  *

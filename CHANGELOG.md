@@ -10,9 +10,8 @@ from.
 ### Added
 
 * A contract specification with stable requirement IDs (`docs/CONTRACT.md`),
-  124 contract tests naming them, and `RequirementCoverageTest`, which fails
-  the build if a requirement has no test or a test names one that does not
-  exist.
+  executable contract tests naming them, and a documented requirement-to-test
+  table.
 * `src/integrationTest`: the contract suite against a real SirixDB, run by CI
   against the server image the contract was measured against and, as an
   advisory drift watch, against `sirixdb/sirix:latest`.
@@ -20,7 +19,7 @@ from.
   server-side oracle cited for each and the server defects found while
   measuring it recorded at the end.
 * Endpoints and parameters that the REST API has and the client did not:
-  multipart bulk resource creation, the path summary, commit messages and
+  multipart bulk resource creation, whole-resource revert, the path summary, commit messages and
   commit timestamps on writes and queries, query plans, history ranges,
   `include-data` on diffs, `numberOfNodes`, `maxChildren` and `prettyPrint` on
   reads, logout, and the unauthenticated `health`, `metrics` and
@@ -62,8 +61,8 @@ from.
 * The database listing decodes: `type` is lowercase and `resources` is absent
   unless asked for.
 * Node keys are `Long`; `Int` could not represent them.
-* `NodeType` knows the fused `OBJECT_NAMED_*` kinds a current server emits and
-  decodes an unknown kind rather than failing the response.
+* `NodeType` knows the fused `OBJECT_NAMED_*` kinds a current server emits.
+  Enum decoding accepts only the documented wire spellings.
 * `logout` sends the body the server accepts — a `principal` envelope whose
   tokens are named `access-token` and `refresh-token` — instead of the token
   object `openapi.yaml` documents, which the server answers with a 400. A
@@ -73,6 +72,13 @@ from.
   record containing a single quote no longer terminates the literal early;
   `deleteFieldsByKey` and the subtree-history helper were also syntactically
   broken.
+* JSONiq literals preserve ampersands and entity-like text, historical match
+  queries respect revision selectors, and subtree history compares values even
+  when node hashes are disabled.
+* Record pages request type metadata to preserve empty objects and arrays.
+* Integration tests always contact the live server rather than reusing cached
+  results. Release tags transfer staging uploads to the Central Portal; manual
+  dispatch only builds artifacts, including the POM and signatures.
 
 ### Changed
 
@@ -81,8 +87,3 @@ from.
 * The artifact is a library: the `Hello World` entry point and the application
   and shadow plugins are gone, logback is no longer a compile dependency, and
   the public API is explicit (`explicitApi()`).
-
-### Removed
-
-* `revert`: the route does not exist on a current server and is not in
-  `openapi.yaml`.

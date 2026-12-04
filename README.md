@@ -105,14 +105,14 @@ try {
 The wire contract is written down, requirement by requirement, in
 [`docs/CONTRACT.md`](docs/CONTRACT.md), with the server-side oracle cited for
 each rule and the server defects found while measuring it listed at the end.
-Every requirement is named by at least one test, and
-`RequirementCoverageTest` fails the build if one is not.
+The requirement-to-test table is maintained as documentation; it does not
+claim automated coverage enforcement.
 
 Two suites prove it:
 
-* `./gradlew test` — 124 contract tests against a fake server. They assert the
+* `./gradlew test` — contract tests against a fake server. They assert the
   exact bytes the client puts on the wire, and run anywhere, offline.
-* `./gradlew integrationTest` — 32 tests against a real SirixDB. Skipped unless
+* `./gradlew integrationTest` — tests against a real SirixDB. Skipped unless
   `SIRIX_IT_URL` is set.
 
 ```bash

@@ -1,10 +1,8 @@
 # SirixDB Kotlin client — wire contract
 
-This is the specification this client is built and tested against. Every
-requirement has a stable ID, and every test names the IDs it proves in its
-display name, so the mapping is `./gradlew test --info` rather than a table that
-would go stale. `RequirementCoverageTest` fails the build if a requirement here
-has no test, or if a test names a requirement that is not here.
+This is the specification this client is built and tested against. Requirements
+have stable IDs, and tests name those IDs in their display names. The mapping
+below is maintained as documentation; it is not an automated coverage guarantee.
 
 **Oracle.** `bundles/sirix-rest-api/src/main/resources/openapi.yaml` in the
 [`sirixdb/sirix`](https://github.com/sirixdb/sirix) repository, the route table
@@ -12,11 +10,12 @@ in `io.sirix.rest.SirixVerticle` and the handlers under `io.sirix.rest.crud`.
 Where the two disagree, the handlers win and the divergence is recorded below as
 a server-side follow-up rather than copied into the client.
 
-Everything stated here as behaviour was additionally measured against a running
-`sirixdb/sirix:latest` server — in `auth.mode=none`, and the authentication
-rules also against the same image behind the Keycloak realm the server
-repository's `docker-compose.yml` brings up. The `src/integrationTest` suite
-re-measures it on demand (see `README.md`).
+The original contract was measured against `sirixdb/sirix:latest` in
+`auth.mode=none`, with authentication also checked against Keycloak. Revert is
+specified by the [current upstream OpenAPI contract](https://github.com/sirixdb/sirix/blob/4bd039a7efa4e8ae5b22c83843afae1cced4a6ed/bundles/sirix-rest-api/src/main/resources/openapi.yaml),
+not by the older pinned image. Its live-server verification remains pending.
+The regression scenarios added during review have not yet been re-measured
+against either authentication mode; see `docs/REVIEW-VERIFICATION.md`.
 
 ---
 
@@ -25,13 +24,13 @@ re-measures it on demand (see `README.md`).
 | ID | Requirement |
 |---|---|
 | **KC-AUTH-01** | `POST /token` sends a JSON body with exactly `username` and `password`. `grant_type` is not part of `TokenRequest` and is not sent. |
-| **KC-AUTH-02** | The token response is Keycloak's, so its fields are **snake_case**: `access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`, `scope`. The client binds those names. |
+| **KC-AUTH-02** | The token response is Keycloak's, so its fields are **snake_case**: `access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`, `scope`. The client retains `access_token`, `expires_in` and `refresh_token`; unrelated response fields are ignored. |
 | **KC-AUTH-03** | Only `access_token` is always present, so every other field is optional. Measured: `auth.mode=none` answers `access_token`, `token_type`, `sub`, `preferred_username` — no `expires_in`, no `refresh_token`; Keycloak answers `access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`, `scope`, `session_state`, `not-before-policy` — no `sub`, no `preferred_username`. Neither mode is a subset of the other, so a required field in either place makes the client unusable in the other. A token without `expires_in` is treated as non-expiring; one without `refresh_token` is renewed by re-authenticating. |
 | **KC-AUTH-04** | Token renewal posts `{"refresh_token": "<token>"}` to `POST /token`. |
 | **KC-AUTH-05** | Every data request carries `Authorization: Bearer <access_token>`. |
 | **KC-AUTH-06** | A server in `auth.mode=none` needs no credentials: an anonymous client sends **no** `Authorization` header and never calls `/token`. |
 | **KC-AUTH-07** | A cached, unexpired token is reused without a network call; an expired one is refreshed once. |
-| **KC-AUTH-08** | `POST /logout` sends `{"principal": {…}}` — a Vert.x `User` envelope — whose object carries the tokens under the hyphenated names `access-token` and `refresh-token` as well as the token's own snake_case fields. Posting the token object itself, as `openapi.yaml` instructs, answers `400 "Invalid logout payload."`, and omitting the refresh token answers `500 "Cannot revoke null token"` (divergence S11). A token with no refresh token is therefore not revocable, and the client ends such a session locally without a request. |
+| **KC-AUTH-08** | `POST /logout` sends `{"principal": {…}}` — a Vert.x `User` envelope — whose object carries the tokens under the hyphenated names `access-token` and `refresh-token`. Posting the token object itself, as `openapi.yaml` instructs, answers `400 "Invalid logout payload."`, and omitting the refresh token answers `500 "Cannot revoke null token"` (divergence S11). A token with no refresh token is therefore not revocable, and the client ends such a session locally without a request. |
 
 ## 2. Server-level endpoints
 
@@ -70,7 +69,7 @@ the path for reads, writes, deletes and `HEAD` alike.
 | **KC-RES-08** | Optimistic concurrency uses the **`If-Match`** request header (a request `ETag` header is the legacy form). It is required when the resource stores hashes and the target is not the document root. |
 | **KC-RES-09** | `DELETE /{database}/{resource}` removes the resource, or the `nodeId` subtree, under the same `If-Match` precondition. |
 | **KC-RES-10** | Selecting more than one revision wraps the body as `{"sirix":[{"revisionNumber":…,"revision":…}]}`. `revisionTimestamp` is **not** emitted inside that envelope, so it is optional on the client type. |
-| **KC-RES-11** | A paginated read returns a bare array for the first page (`startNodeKey` absent or `0`) and `{"value":[…]}` once `startNodeKey` is greater than 0. Both shapes decode to a list of records. |
+| **KC-RES-11** | A paginated read returns a bare array for the first page (`startNodeKey` absent or `0`) and `{"value":[…]}` once `startNodeKey` is greater than 0. Both shapes decode to a list of records. `readRecordPage` requests full metadata so `values()` preserves empty objects and arrays. |
 | **KC-RES-12** | `GET /{database}/{resource}?query=…` runs a resource-scoped query with `startResultSeqIndex`/`endResultSeqIndex`. |
 
 ## 5. Versioning endpoints
@@ -88,6 +87,7 @@ XML database.
 | **KC-DIF-01** | `GET /{database}/{resource}/diff` requires `first-revision` and `second-revision`, both **integers**, with `1 ≤ first < second`. `end-revision`, `first-revision-timestamp` and `end-revision-timestamp` are not diff parameters; sending them yields `400 "First and second revision must be specified."` |
 | **KC-DIF-02** | Optional diff parameters: `startNodeKey` (int64), `maxDepth` (int64), `include-data` (boolean). |
 | **KC-DIF-03** | The diff envelope is `{"database","resource","old-revision","new-revision","diffs":[…]}`; each entry holds exactly one of `insert`, `delete`, `update`, `replace`. |
+| **KC-REV-01** | `POST /{database}/{resource}/revert` appends a whole-resource restoration for JSON or XML. Its JSON body requires positive `targetRevision`, with optional positive `expectedHead` and `message`. It returns 201 with `revision` and `previousHead`; stale heads return 409 and pruned targets 410. No automatic retry is performed. |
 | **KC-PS-01** | `GET /{database}/{resource}/pathSummary` takes an optional `revision` and returns `{"pathSummary":[{"nodeKey","path","references","level"}]}`. |
 
 ## 6. Errors
@@ -103,7 +103,7 @@ XML database.
 | ID | Requirement |
 |---|---|
 | **KC-TYP-01** | Node keys are `int64` on the wire and `Long` in the client. |
-| **KC-TYP-02** | A current server emits the node kinds `OBJECT`, `ARRAY`, the **fused** object members `OBJECT_NAMED_{OBJECT,ARRAY,STRING,NUMBER,BOOLEAN,NULL}`, and the values `STRING_VALUE`, `NUMBER_VALUE`, `BOOLEAN_VALUE`, `NULL_VALUE`. `openapi.yaml` also lists the legacy `OBJECT_KEY` and `OBJECT_*_VALUE` kinds, so the client models both sets, and an **unknown** kind must not fail decoding. |
+| **KC-TYP-02** | A current server emits the node kinds `OBJECT`, `ARRAY`, the **fused** object members `OBJECT_NAMED_{OBJECT,ARRAY,STRING,NUMBER,BOOLEAN,NULL}`, and the values `STRING_VALUE`, `NUMBER_VALUE`, `BOOLEAN_VALUE`, `NULL_VALUE`. `openapi.yaml` also lists the legacy `OBJECT_KEY` and `OBJECT_*_VALUE` kinds, so the client models both sets, and rejects unknown kinds and case variants. |
 | **KC-TYP-03** | `metadata.hash` is a **16-character hex** string while the `ETag` header is the **same number in decimal**; they are not interchangeable as `If-Match` values. The hex form is unsigned, so it does not always fit a signed `Long` parse (`fb116d9324ebd299`), and the decimal `ETag` can be negative. The client exposes the conversion rather than letting callers guess. |
 | **KC-TYP-05** | In `withMetaData` output a fused member whose value is an object or array carries a **bare array** of child nodes as its `value` — there is no inner wrapper node for the container. |
 | **KC-TYP-04** | `diff` operation types are `jsonFragment`, `boolean`, `string`, `null`, `number`; `insertPosition` is `asFirstChild` or `asRightSibling`. |
@@ -114,9 +114,70 @@ XML database.
 
 | ID | Requirement |
 |---|---|
-| **KC-STO-01** | Database names, resource names and JSON payloads interpolated into a JSONiq string literal are escaped by doubling `'`, so a value containing a single quote cannot terminate the literal or inject an expression. |
+| **KC-STO-01** | Database names, resource names and JSON payloads interpolated into a JSONiq string literal are escaped by replacing `&` with `&amp;` before doubling `'`, preserving entity-like text and preventing a single quote from terminating the literal. |
 | **KC-STO-02** | `deleteFieldsByKey` and `deleteFields` iterate the field list they declare; neither references an undeclared variable. |
 | **KC-STO-03** | Each store operation uses the endpoint its effect requires: existence is `HEAD /{db}/{res}`, creation `PUT /{db}/{res}`, the store's history `GET /{db}/{res}/history`, a key lookup a `nodeId` read, a match query a `query` read, and every insert, update or delete an updating query on `POST /`. A read that answers no body, or a body without the `rest` envelope, is an empty result and not a failure — an updating query answers exactly that. |
+| **KC-STO-04** | `findMany` searches the selected revision, including timestamp selectors, using the resource context plus the configured root path. |
+| **KC-STO-05** | Both subtree-history helpers include the first state and subsequent value changes, excluding unchanged states even when `hashType=NONE` yields zero hashes. |
+
+## Requirement to test
+
+These names identify executable scenarios; the table does not establish that
+those scenarios ran or exhaust every edge case.
+
+| Requirement | Contract test | Integration test |
+| --- | --- | --- |
+| KC-AUTH-01 | tokenRequestBody, hostNormalisation, emptyHostMessage | authenticatedSession |
+| KC-AUTH-02 | tokenResponseIsSnakeCase | authenticatedSession |
+| KC-AUTH-03 | tokenResponseWithoutKeycloakFields, tokenWithoutExpiryIsNotRenewed, expiredTokenWithoutRefreshTokenReauthenticates | authenticatedSession |
+| KC-AUTH-04 | expiredTokenIsRefreshed | — |
+| KC-AUTH-05 | bearerHeader | authenticatedSession |
+| KC-AUTH-06 | anonymousSessionSendsNoCredentials, anonymousManager, logoutWithoutASession, anonymousOperationsSendNoHeader | — |
+| KC-AUTH-07 | tokenIsCached, renewalLeewayBoundary | — |
+| KC-AUTH-08 | logoutSendsPrincipalEnvelope, logoutWithoutRefreshTokenSendsNothing, logoutPayloadFields | authenticatedSession |
+| KC-SRV-01 | databaseListingType, databaseListingXmlType, databaseTypeMapping, databaseTypeFromWire, enumSpellingsAreExact | databaseListing |
+| KC-SRV-02 | databaseListingWithoutResources | databaseListing |
+| KC-SRV-03 | queryBodyOmitsAbsentFields, queryBodyWithOptionalFields | queries |
+| KC-SRV-04 | queryResultEnvelope, queryResultWithPlan, planStages | queries, queryPlan |
+| KC-SRV-05 | deleteAll | emptyListingDecodes |
+| KC-SRV-06 | observabilityEndpoints | observability |
+| KC-DB-01 | createDatabase, createXmlDatabase | — |
+| KC-DB-02 | listResources, jsonStoreNeedsJsonDatabase | resourceListing |
+| KC-DB-03 | deleteDatabase | — |
+| KC-DB-04 | bulkCreate, bulkCreateNeedsParts | bulkCreate |
+| KC-RES-01 | createResource, createResourceWithOptions, writesReturnTheServerBody | — |
+| KC-RES-02 | headPathIncludesDatabase, headOfXmlResource, resourceExists, resourceDoesNotExist, headCoordinates | existence |
+| KC-RES-03 | negativeEtag, quotedEtag, absentEtag, emptyEtag, missingResourceOnHead | nodeHashes |
+| KC-RES-04 | readParameters, readWithoutParameters, readSingleRevision, readRevisionRange, readTimestampRange, noParametersMeansNoQueryString | plainRead |
+| KC-RES-05 | paginationCursorIsStartNodeKey | paginationAdvances, legacyCursorNameIsRejected |
+| KC-RES-06 | metadataParameter | metadataModes |
+| KC-RES-07 | updatePathAndPrecondition, insertionModes, jsonHasNoReplaceMode, xmlAcceptsReplaceMode, updateCommitMetadata, updateWithoutPrecondition, clientLevelOptionalHeaders | updateWithPrecondition, commitMetadata |
+| KC-RES-08 | updateFetchesHash, updateWithoutHash | updateWithPrecondition, staleprecondition |
+| KC-RES-09 | deleteSubtree, deleteResource, deleteCoordinates, clientLevelOptionalHeaders | deletes |
+| KC-RES-10 | multiRevisionEnvelope, historyHelpersDecode | multiRevisionRead, storeHistoryHelpers |
+| KC-RES-11 | paginatedShapes, recordPageCursor, recordPageValues, recordPageEdges, recordPageContainers | paginationAdvances, pagingVisitsEveryRecordOnce, pagingPreservesContainers |
+| KC-RES-12 | resourceScopedQuery, nestedRoot | — |
+| KC-HIS-01 | historyAcceptHeader | xmlHistory |
+| KC-HIS-02 | historyItemFields | history |
+| KC-HIS-03 | historyPagination, historyRangeNeedsBothBounds | history |
+| KC-DIF-01 | diffRevisionParameters, diffRevisionConstraint | diff |
+| KC-DIF-02 | diffOptionalParameters | diff |
+| KC-DIF-03 | diffEnvelope, diffOperationKinds | diff |
+| KC-REV-01 | revertResource, revertFailures | Pending compatible server image |
+| KC-PS-01 | pathSummary, pathSummaryWithoutRevision | pathSummary |
+| KC-ERR-01 | errorEnvelope, undecodableBody, errorWithoutAMessage | invalidQuery |
+| KC-ERR-02 | statusTypes | unknownNodeKey |
+| KC-ERR-03 | emptyNotFoundBody, nonJsonErrorBody, emptyBodyWhereOneIsRequired, observabilityWithoutABody | — |
+| KC-TYP-01 | nodeKeysAreLongs | — |
+| KC-TYP-02 | nodeKinds, enumSpellingsAreExact | fusedMemberKinds |
+| KC-TYP-03 | hashEncodings, invalidHash | hashEncodingsAgree |
+| KC-TYP-04 | diffOperationKinds, diffValueTypes, enumSpellingsAreExact | — |
+| KC-TYP-05 | metadataUnwraps, metadataUnwrapsEachContainerKind, metadataUnwrapsWithoutTypes, metadataTree, scalarHasNoChildren | — |
+| KC-STO-01 | fieldListIsEscaped, quotesAreEscaped, namesAreEscaped, literalEscaping, ampersandsAreEscaped, insertGoesThroughQueryEndpoint, subtreeRevisionQueryIsComplete | quoteRoundTrip, quotedNames, ampersandRoundTrip |
+| KC-STO-02 | deleteFieldsUsesDeclaredVariable, deleteFieldsByQueryUsesDeclaredVariable | deleteFields |
+| KC-STO-03 | storeOperationsReturnTheServerBody, storeDoesNotExist, endpoints, updatingQueries, upsertSelectsItsOwnFunction, recordQueriesDecode, revisionQueriesDecode | — |
+| KC-STO-04 | findManyUsesRevisionContext | findManyAtRevision |
+| KC-STO-05 | — | subtreeHistoryWithAndWithoutHashes |
 
 ---
 

@@ -85,11 +85,8 @@ tasks.register('integrationTest', Test) {
     classpath = sourceSets.integrationTest.runtimeClasspath
     useJUnitPlatform()
     shouldRunAfter tasks.named('test')
-    // Which server the suite ran against is part of its result. Without these,
-    // Gradle calls the task up to date after a run against a different server
-    // and reports the previous server's outcome as this one's.
-    inputs.property('sirixItUrl', providers.environmentVariable('SIRIX_IT_URL')).optional(true)
-    inputs.property('sirixItUser', providers.environmentVariable('SIRIX_IT_USER')).optional(true)
+    outputs.upToDateWhen { false }
+    outputs.doNotCacheIf('Requires a live server') { true }
     testLogging {
         events 'failed', 'skipped'
         exceptionFormat = 'full'

@@ -493,6 +493,84 @@ class SirixServerIT {
     }
 
     @Test
+    @DisplayName("KC-STO-01: ampersands round-trip through every JSONiq literal consumer")
+    fun ampersandRoundTrip() {
+        val name = "A&B&amp;'s"
+        val db = sirix.database("${databaseName}_A&B&amp;", DbType.JSON)
+        db.create()
+        try {
+            val store = db.getJsonStore(name)
+            val resource = db.getResource(name)
+            store.create("[]")
+            store.insertOne("""{"A&B":"&amp;","text":"A&B &#65; &apos;"}""")
+            store.insertMany(listOf("""{"A&B":"second"}"""))
+            assertThat(resource.readTree()).isEqualTo(
+                DefaultObjectMapper.instance.readTree("""[{"A&B":"&amp;","text":"A&B &#65; &apos;"},{"A&B":"second"}]"""),
+            )
+            assertThat(store.findMany("""{"A&B":"&amp;"}""")).hasSize(1)
+            val key = requireNotNull(resource.readRecordPage(10).records.first().metadata.nodeKey)
+            store.updateByKey(key, """{"text":"A&B"}""")
+            assertThat(resource.readTree().get(0).get("text").asText()).isEqualTo("A&B")
+            store.updateMany("""{"A&B":"second"}""", """{"A&B":"updated &amp;"}""")
+            assertThat(resource.readTree().get(1).get("A&B").asText()).isEqualTo("updated &amp;")
+            store.deleteFieldsByKey(key, listOf("A&B"))
+            assertThat(resource.readTree().get(0).has("A&B")).isFalse()
+            store.deleteFields("""{"A&B":"updated &amp;"}""", listOf("A&B"))
+            assertThat(resource.readTree().get(1).has("A&B")).isFalse()
+            store.deleteRecords("""{"text":"A&B"}""")
+            assertThat(resource.readTree()).isEqualTo(DefaultObjectMapper.instance.readTree("[{}]"))
+        } finally {
+            db.delete()
+        }
+    }
+
+    @Test
+    @DisplayName("KC-RES-11: page values preserve empty objects, arrays and nested containers")
+    fun pagingPreservesContainers() {
+        val resource = database.getResource("page_containers")
+        val input = """[{},{"nested":{}},[],{"nested":[]}]"""
+        resource.create(input)
+        val values = mutableListOf<com.fasterxml.jackson.databind.JsonNode>()
+        var cursor: Long? = null
+        do {
+            val page = resource.readRecordPage(2, startNodeKey = cursor)
+            values.addAll(page.values())
+            cursor = page.nextStartNodeKey
+        } while (cursor != null)
+        assertThat(values).isEqualTo(DefaultObjectMapper.instance.readTree(input).toList())
+    }
+
+    @Test
+    @DisplayName("KC-STO-04: findMany searches the selected revision and nested root")
+    fun findManyAtRevision() {
+        val store = database.getJsonStore("historical_matches", root = ".records")
+        store.create("""{"records":[{"a":1}]}""")
+        val first = store.resourceHistory().single()
+        store.updateMany("""{"a":1}""", """{"a":2}""")
+        assertThat(store.findMany("""{"a":1}""")).isEmpty()
+        for (revision in listOf(Revision.of(1), Revision.at(first.revisionTimestamp))) {
+            val matches = store.findMany("""{"a":1}""", revision)
+            assertThat(matches).isEqualTo(listOf(DefaultObjectMapper.instance.readTree("""{"a":1}""")))
+        }
+    }
+
+    @Test
+    @DisplayName("KC-STO-05: subtree histories include changes and exclude unrelated commits for every hash mode")
+    fun subtreeHistoryWithAndWithoutHashes() {
+        for (hashType in listOf(HashType.NONE, HashType.ROLLING, HashType.POSTORDER)) {
+            val name = "subtree_${hashType.name}"
+            val store = database.getJsonStore(name)
+            store.create("""[{"a":1}]""", hashType = hashType)
+            store.updateByKey(2L, """{"a":2}""")
+            store.insertOne("""{"unrelated":true}""")
+            val embedded = store.historyEmbed(2L)
+            assertThat(embedded.map { it.revisionNumber }).isEqualTo(listOf(1, 2))
+            assertThat(embedded.map { it.revision!!.get("a").asInt() }).isEqualTo(listOf(1, 2))
+            assertThat(store.historySubtreeRevision(2L).map { it.revisionNumber }).isEqualTo(listOf(1, 2))
+        }
+    }
+
+    @Test
     @DisplayName("KC-STO-02: deleteFieldsByKey removes the fields it is given")
     fun deleteFields() {
         val store = database.getJsonStore("fields")

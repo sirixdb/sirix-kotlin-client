@@ -212,9 +212,7 @@ class WireContractTest {
             // What the server's revoke call actually reads.
             assertThat(principal.get("access-token").asText()).isEqualTo("keycloak-access-token")
             assertThat(principal.get("refresh-token").asText()).isEqualTo("keycloak-refresh-token")
-            // Kept so the request survives the server being fixed to read what
-            // `openapi.yaml` documents.
-            assertThat(principal.get("access_token").asText()).isEqualTo("keycloak-access-token")
+            assertThat(principal.size()).isEqualTo(2)
         }
 
         @Test
@@ -280,27 +278,18 @@ class WireContractTest {
         }
 
         @Test
-        @DisplayName("KC-AUTH-08: the logout payload carries exactly the fields the token had")
+        @DisplayName("KC-AUTH-08: logout retains only the working token pair")
         fun logoutPayloadFields() {
-            val full =
-                MAPPER
-                    .readValue(TOKEN_KEYCLOAK, TokenResponse::class.java)
-                    .logoutPayload()["principal"] as Map<*, *>
-            assertThat(full["token_type"]).isEqualTo("Bearer")
-            assertThat(full["expires_in"]).isEqualTo(300L)
-            assertThat(full["refresh_expires_in"]).isEqualTo(1800L)
-            assertThat(full["scope"]).isEqualTo("profile email")
-            assertThat(full["refresh-token"]).isEqualTo("keycloak-refresh-token")
-
-            // Fields the token did not carry are absent rather than null, and
-            // unrecognised ones are passed back as the server sent them.
-            val sparse =
-                MAPPER
-                    .readValue(TOKEN_AUTH_MODE_NONE, TokenResponse::class.java)
-                    .logoutPayload()["principal"] as Map<*, *>
-            assertThat(sparse.keys.map { it.toString() }).doesNotContain("expires_in")
-            assertThat(sparse.keys.map { it.toString() }).doesNotContain("refresh-token")
-            assertThat(sparse["preferred_username"]).isEqualTo("admin")
+            server.enqueue(json(TOKEN_KEYCLOAK))
+            val full = client().authenticate(USER, PASSWORD).logoutPayload()
+            nextRequest()
+            assertThat(full).isEqualTo(
+                mapOf("principal" to mapOf("access-token" to "keycloak-access-token", "refresh-token" to "keycloak-refresh-token")),
+            )
+            server.enqueue(json(TOKEN_AUTH_MODE_NONE))
+            val sparse = client().authenticate(USER, PASSWORD).logoutPayload()
+            nextRequest()
+            assertThat(sparse).isEqualTo(mapOf("principal" to mapOf("access-token" to "auth-mode-none")))
         }
     }
 
@@ -755,7 +744,7 @@ class WireContractTest {
             assertThat(first.records[0].metadata.nodeKey).isEqualTo(2L)
             assertThat(first.nextStartNodeKey).isEqualTo(4L)
             val request = nextRequest()
-            assertThat(request.url.queryParameter("withMetaData")).isEqualTo("nodeKey")
+            assertThat(request.url.queryParameter("withMetaData")).isEqualTo("true")
             assertThat(request.url.queryParameter("nextTopLevelNodes")).isEqualTo("2")
 
             // A short page is the last one, so the loop ends.
@@ -765,6 +754,25 @@ class WireContractTest {
             assertThat(last.records).hasSize(1)
             assertThat(last.nextStartNodeKey).isNull()
             assertThat(nextRequest().url.queryParameter("startNodeKey")).isEqualTo("4")
+        }
+
+        @Test
+        @DisplayName("KC-RES-11: record pages preserve empty and nested container types")
+        fun recordPageContainers() {
+            val body =
+                """{"value":[
+                    {"metadata":{"nodeKey":2,"type":"OBJECT"},"value":[]},
+                    {"metadata":{"nodeKey":3,"type":"ARRAY"},"value":[]},
+                    {"metadata":{"nodeKey":4,"type":"OBJECT"},"value":[
+                        {"key":"nested","metadata":{"nodeKey":5,"type":"OBJECT_NAMED_OBJECT"},"value":[]},
+                        {"key":"array","metadata":{"nodeKey":6,"type":"OBJECT_NAMED_ARRAY"},"value":[]}]}]}"""
+            for (cursor in listOf(null, 1L)) {
+                server.enqueue(json(body))
+                val page = resource().readRecordPage(3, startNodeKey = cursor)
+                assertThat(page.values()).isEqualTo(MAPPER.readTree("""[{},[],{"nested":{},"array":[]}]""").toList())
+                assertThat(page.nextStartNodeKey).isEqualTo(4L)
+                assertThat(nextRequest().url.queryParameter("withMetaData")).isEqualTo("true")
+            }
         }
 
         @Test
@@ -1075,6 +1083,44 @@ class WireContractTest {
     @DisplayName("versioning endpoints")
     inner class Versioning {
         @Test
+        @DisplayName("KC-REV-01: revert sends a JSON body for JSON and XML resources")
+        fun revertResource() {
+            for (type in listOf(DbType.JSON, DbType.XML)) {
+                server.enqueue(json("""{"revision":3,"previousHead":2}"""))
+                val result = resource(type = type).revert(1, expectedHead = 2, message = "Undo & restore")
+                assertThat(result).isEqualTo(RevertResult(3, 2))
+                val request = nextRequest()
+                assertThat(request.method).isEqualTo("POST")
+                assertThat(request.url.encodedPath).isEqualTo("/$DB/$RES/revert")
+                assertThat(request.url.query).isNull()
+                assertThat(request.headers["Content-Type"]!!).contains("application/json")
+                assertThat(request.headers["Accept"]).isEqualTo("application/json")
+                assertThat(request.queryBody()).isEqualTo(
+                    MAPPER.readTree("""{"targetRevision":1,"expectedHead":2,"message":"Undo & restore"}"""),
+                )
+            }
+            server.enqueue(json("""{"revision":4,"previousHead":3}"""))
+            assertThat(client().revert(DB, RES, 1, null, null, "token")).isEqualTo(RevertResult(4, 3))
+            val request = nextRequest()
+            assertThat(request.queryBody()).isEqualTo(MAPPER.readTree("""{"targetRevision":1}"""))
+            assertThat(request.headers["Authorization"]).isEqualTo("Bearer token")
+        }
+
+        @Test
+        @DisplayName("KC-REV-01: revert rejects invalid coordinates and preserves server failures")
+        fun revertFailures() {
+            assertThrows(IllegalArgumentException::class.java) { resource().revert(0) }
+            assertThrows(IllegalArgumentException::class.java) { resource().revert(1, expectedHead = 0) }
+            assertThat(server.requestCount).isEqualTo(0)
+            for (status in listOf(409, 410)) {
+                server.enqueue(error(status, "Revert refused"))
+                val failure = assertThrows(SirixHttpClientException::class.java) { resource().revert(1, expectedHead = 2) }
+                assertThat(failure.statusCode).isEqualTo(status)
+                nextRequest()
+            }
+        }
+
+        @Test
         @DisplayName("KC-HIS-01: history always asks for application/json, even for an XML database")
         fun historyAcceptHeader() {
             server.enqueue(json(HISTORY_BODY))
@@ -1332,9 +1378,18 @@ class WireContractTest {
             assertThrows(IllegalArgumentException::class.java) { DataType.fromWire("fragment") }
 
             assertThat(InsertPosition.fromWire("asFirstChild")).isEqualTo(InsertPosition.AS_FIRST_CHILD)
-            assertThat(InsertPosition.fromWire("ASRIGHTSIBLING")).isEqualTo(InsertPosition.AS_RIGHT_SIBLING)
+            assertThat(InsertPosition.fromWire("asRightSibling")).isEqualTo(InsertPosition.AS_RIGHT_SIBLING)
             assertThat(InsertPosition.AS_LEFT_SIBLING.toWire()).isEqualTo("asLeftSibling")
             assertThrows(IllegalArgumentException::class.java) { InsertPosition.fromWire("before") }
+        }
+
+        @Test
+        @DisplayName("KC-SRV-01, KC-TYP-02, KC-TYP-04: enum decoding rejects case variants")
+        fun enumSpellingsAreExact() {
+            assertThrows(IllegalArgumentException::class.java) { DbType.fromWire("XML") }
+            assertThrows(IllegalArgumentException::class.java) { NodeType.fromWire("object") }
+            assertThrows(IllegalArgumentException::class.java) { DataType.fromWire("JSONFRAGMENT") }
+            assertThrows(IllegalArgumentException::class.java) { InsertPosition.fromWire("ASRIGHTSIBLING") }
         }
 
         @Test
@@ -1359,20 +1414,20 @@ class WireContractTest {
         }
 
         @Test
-        @DisplayName("KC-TYP-02: the fused object-member kinds decode, and an unknown kind does not fail")
+        @DisplayName("KC-TYP-02: the fused object-member kinds decode with exact server spellings")
         fun nodeKinds() {
             assertThat(NodeType.fromWire("OBJECT_NAMED_STRING")).isEqualTo(NodeType.OBJECT_NAMED_STRING)
             assertThat(NodeType.fromWire("OBJECT_NAMED_ARRAY")).isEqualTo(NodeType.OBJECT_NAMED_ARRAY)
             assertThat(NodeType.fromWire("NUMBER_VALUE")).isEqualTo(NodeType.NUMBER_VALUE)
             assertThat(NodeType.fromWire("OBJECT_KEY")).isEqualTo(NodeType.OBJECT_KEY)
-            assertThat(NodeType.fromWire("SOMETHING_NEW")).isEqualTo(NodeType.UNKNOWN)
+            assertThrows(IllegalArgumentException::class.java) { NodeType.fromWire("SOMETHING_NEW") }
         }
 
         @Test
         @DisplayName("KC-SRV-01: a database type is read from its lowercase wire name only")
         fun databaseTypeMapping() {
             assertThat(DbType.fromWire("json")).isEqualTo(DbType.JSON)
-            assertThat(DbType.fromWire("XML")).isEqualTo(DbType.XML)
+            assertThat(DbType.fromWire("xml")).isEqualTo(DbType.XML)
             assertThat(DbType.JSON.toWire()).isEqualTo("json")
             assertThat(DbType.JSON.mediaType).isEqualTo("application/json")
             assertThrows(IllegalArgumentException::class.java) { DbType.fromWire("yaml") }
@@ -1548,12 +1603,12 @@ class WireContractTest {
         }
 
         @Test
-        @DisplayName("KC-SRV-01: a database type decodes from its wire name or its media type, and nothing else")
+        @DisplayName("KC-SRV-01: a database type decodes only its lowercase wire name")
         fun databaseTypeFromWire() {
             assertThat(DbType.fromWire("json")).isEqualTo(DbType.JSON)
-            assertThat(DbType.fromWire("XML")).isEqualTo(DbType.XML)
-            assertThat(DbType.fromWire("application/json")).isEqualTo(DbType.JSON)
-            assertThat(DbType.fromWire("APPLICATION/XML")).isEqualTo(DbType.XML)
+            assertThat(DbType.fromWire("xml")).isEqualTo(DbType.XML)
+            assertThrows(IllegalArgumentException::class.java) { DbType.fromWire("application/json") }
+            assertThrows(IllegalArgumentException::class.java) { DbType.fromWire("APPLICATION/XML") }
             assertThrows(IllegalArgumentException::class.java) { DbType.fromWire("yaml") }
             assertThrows(IllegalArgumentException::class.java) { DbType.fromWire("") }
         }
@@ -1692,10 +1747,17 @@ class WireContractTest {
         @Test
         @DisplayName("KC-SRV-04: a query plan decodes every stage name the server can report")
         fun planStages() {
-            PlanStage.entries.forEach { stage ->
-                server.enqueue(json("""{"results":{"rest":[1]},"plan":{"stage":"${stage.wireValue}"}}"""))
+            val stages =
+                mapOf(
+                    PlanStage.PARSED to "parsed",
+                    PlanStage.OPTIMIZED to "optimized",
+                    PlanStage.BOTH to "both",
+                    PlanStage.CANDIDATES to "candidates",
+                )
+            stages.forEach { (stage, wireValue) ->
+                server.enqueue(json("""{"results":{"rest":[1]},"plan":{"stage":"$wireValue"}}"""))
                 sirix().queryWithPlan("1", planStage = stage)
-                assertThat(nextRequest().queryBody().get("planStage").asText()).isEqualTo(stage.wireValue)
+                assertThat(nextRequest().queryBody().get("planStage").asText()).isEqualTo(wireValue)
             }
         }
     }
@@ -1865,8 +1927,36 @@ class WireContractTest {
         @DisplayName("KC-STO-01: the escape is the one XQuery defines for a single-quoted literal")
         fun literalEscaping() {
             assertThat(JsonStore.jsoniqLiteral("plain")).isEqualTo("'plain'")
+            assertThat(JsonStore.jsoniqLiteral("A&B &amp; &#65; &apos;")).isEqualTo("'A&amp;B &amp;amp; &amp;#65; &amp;apos;'")
             assertThat(JsonStore.jsoniqLiteral("it's")).isEqualTo("'it''s'")
             assertThat(JsonStore.jsoniqLiteral("''")).isEqualTo("''''''")
+        }
+
+        @Test
+        @DisplayName("KC-STO-01: ampersands in payloads and names survive JSONiq entity expansion")
+        fun ampersandsAreEscaped() {
+            server.enqueue(json(""))
+            store(dbName = "A&B", resourceName = "&amp;").insertMany(listOf("""{"text":"A&B &amp;"}"""))
+            val query = nextRequest().queryText()
+            assertThat(query).contains("jn:doc('A&amp;B','&amp;amp;')")
+            assertThat(query).contains("""jn:parse('[{"text":"A&amp;B &amp;amp;"}]')""")
+        }
+
+        @Test
+        @DisplayName("KC-STO-04: findMany uses the selected revision context and nested root")
+        fun findManyUsesRevisionContext() {
+            for (revision in listOf(Revision.of(1), Revision.at(Instant.parse(TIMESTAMP)))) {
+                server.enqueue(json("""{"rest":[{"a":1}]}"""))
+                assertThat(store(root = ".records").findMany("""{"a":1}""", revision)).hasSize(1)
+                val url = nextRequest().url
+                assertThat(url.queryParameter("query")!!).contains("for \$i in \$\$.records where")
+                assertThat(url.queryParameter("query")!!).doesNotContain("jn:doc(")
+                if (revision.revisionNumber != null) {
+                    assertThat(url.queryParameter("revision")).isEqualTo("1")
+                } else {
+                    assertThat(url.queryParameter("revision-timestamp")).isEqualTo(TIMESTAMP)
+                }
+            }
         }
 
         @Test

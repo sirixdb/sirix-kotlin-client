@@ -98,7 +98,7 @@ public class JsonStore(
         queryRecords(
             """
             $QUERY_FUNCTION
-            for ${'$'}i in $document where local:q(${'$'}i, jn:parse(${jsoniqLiteral(queryMatch)})) return ${'$'}i
+            for ${'$'}i in ${'$'}${'$'}$root where local:q(${'$'}i, jn:parse(${jsoniqLiteral(queryMatch)})) return ${'$'}i
             """.trimIndent(),
             revision,
         )
@@ -116,7 +116,7 @@ public class JsonStore(
             let ${'$'}node := sdb:select-item(${'$'}${'$'}, $nodeKey)
             let ${'$'}result := for ${'$'}rev in jn:all-times(${'$'}node)
              return if (not(exists(jn:previous(${'$'}rev)))) then ${'$'}rev
-             else if (sdb:hash(${'$'}rev) ne sdb:hash(jn:previous(${'$'}rev))) then ${'$'}rev
+             else if (not(deep-equal(${'$'}rev, jn:previous(${'$'}rev)))) then ${'$'}rev
              else ()
             return ${'$'}result
             """.trimIndent(),
@@ -145,7 +145,7 @@ public class JsonStore(
             let ${'$'}node := sdb:select-item(${'$'}${'$'}, $nodeKey)
             let ${'$'}result := for ${'$'}rev in jn:all-times(${'$'}node)
              return if (not(exists(jn:previous(${'$'}rev)))) then $coordinates
-             else if (sdb:hash(${'$'}rev) ne sdb:hash(jn:previous(${'$'}rev))) then $coordinates
+             else if (not(deep-equal(${'$'}rev, jn:previous(${'$'}rev)))) then $coordinates
              else ()
             return ${'$'}result
             """.trimIndent(),
@@ -271,15 +271,7 @@ public class JsonStore(
     private fun List<String>.toJsoniqArray(): String = "jn:parse(${jsoniqLiteral(mapper.writeValueAsString(this))})"
 
     public companion object {
-        /**
-         * Renders [value] as a JSONiq string literal.
-         *
-         * XQuery escapes a single quote inside a single-quoted literal by
-         * doubling it, and that is the only escape such a literal needs — which
-         * is why this is enough to keep a payload from breaking out of one
-         * (KC-STO-01).
-         */
-        public fun jsoniqLiteral(value: String): String = "'" + value.replace("'", "''") + "'"
+        public fun jsoniqLiteral(value: String): String = "'" + value.replace("&", "&amp;").replace("'", "''") + "'"
 
         private val QUERY_FUNCTION =
             """

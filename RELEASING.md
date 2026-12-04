@@ -1,7 +1,8 @@
 # Releasing
 
-The artifact is `io.sirix:sirix-kotlin-client`, published to Maven Central from
-the `release` workflow when a `v*` tag is pushed. Nothing is published by hand.
+The artifact is `io.sirix:sirix-kotlin-client`. The `release` workflow uploads
+it only when a `v*` tag is pushed; a validated staging deployment is then
+released in the Central Portal. Manual workflow dispatch is a dry run.
 
 ## Once, before the first release
 
@@ -18,7 +19,8 @@ The signing key's public half must be on a keyserver Central checks, and the
 `io.sirix` namespace must be verified in the Central Portal.
 
 Then prove the pipeline without publishing: run the `release` workflow by hand
-with `publish` left false. It builds, signs and uploads the artifacts to the
+using `workflow_dispatch`. Manual dispatch always performs a dry run, even
+when a tag is selected. It builds, signs and uploads the artifacts to the
 run's own artifact store, so you can inspect the jar, the sources jar, the
 javadoc jar, the POM and the `.asc` signatures before anything leaves the
 repository.
@@ -43,8 +45,11 @@ repository.
    git push origin v1.0.0
    ```
 
-5. The workflow verifies, signs and publishes. A non-snapshot version goes to
-   the Central Portal's staging area and still has to be released there.
+5. The tag-push workflow verifies, signs and uploads. For a non-snapshot
+   version it then calls Sonatype's manual staging transfer endpoint on the
+   same runner, using the Portal token and `publishing_type=user_managed`.
+   This creates a deployment in the Central Portal, where validation and a
+   manual release are still required. See the [Sonatype staging handoff](https://central.sonatype.org/publish/publish-portal-ossrh-staging-api/#ensuring-deployment-visibility-in-the-central-publisher-portal).
 6. Smoke-test what was actually published, from a clean directory, against a
    real server — not the build output:
 
@@ -77,3 +82,16 @@ repository.
 `version` ending in `-SNAPSHOT` publishes to the Central snapshot repository
 instead; the `build.gradle` publishing block switches the URL on the suffix, so
 no extra configuration is needed.
+
+## Readiness
+
+No release has been published by this change. Before the first publication,
+configure the four secrets and namespace, inspect the manual dry-run artifact
+(`build/libs` and `build/publications/maven`, including POM, module metadata
+and signatures), then complete tag publication, Portal validation/release and
+the published-artifact smoke test above. The review regressions and the new
+revert endpoint still need live-server evidence; see
+[`docs/REVIEW-VERIFICATION.md`](docs/REVIEW-VERIFICATION.md).
+
+PIT remains an optional, non-blocking Gradle target (`./gradlew pitest`), not a
+step on every CI build. It is not a substitute for the release checks.

@@ -1,7 +1,5 @@
 package io.sirix.ktsirix
 
-import com.fasterxml.jackson.annotation.JsonAnyGetter
-import com.fasterxml.jackson.annotation.JsonAnySetter
 import com.fasterxml.jackson.annotation.JsonIgnore
 import com.fasterxml.jackson.annotation.JsonProperty
 import java.time.Instant
@@ -14,42 +12,12 @@ import java.time.Instant
  * guaranteed: a server started with `auth.mode=none` answers with
  * `{"access_token","token_type","sub","preferred_username"}` and no
  * `expires_in` or `refresh_token` at all (KC-AUTH-03).
- *
- * Unrecognised fields are kept in [additionalFields] so the whole principal can
- * be handed back to `POST /logout` (KC-AUTH-08).
  */
 public data class TokenResponse(
     @JsonProperty("access_token") val accessToken: String,
-    @JsonProperty("token_type") val tokenType: String? = null,
     @JsonProperty("expires_in") val expiresIn: Long? = null,
     @JsonProperty("refresh_token") val refreshToken: String? = null,
-    @JsonProperty("refresh_expires_in") val refreshExpiresIn: Long? = null,
-    @JsonProperty("scope") val scope: String? = null,
 ) {
-    @get:JsonAnyGetter
-    public val additionalFields: MutableMap<String, Any?> = LinkedHashMap()
-
-    @JsonAnySetter
-    internal fun putAdditionalField(
-        name: String,
-        value: Any?,
-    ) {
-        additionalFields[name] = value
-    }
-
-    /** The token's fields as the server sent them. */
-    @JsonIgnore
-    public fun fields(): Map<String, Any?> =
-        buildMap {
-            put("access_token", accessToken)
-            tokenType?.let { put("token_type", it) }
-            expiresIn?.let { put("expires_in", it) }
-            refreshToken?.let { put("refresh_token", it) }
-            refreshExpiresIn?.let { put("refresh_expires_in", it) }
-            scope?.let { put("scope", it) }
-            putAll(additionalFields)
-        }
-
     /**
      * The body `POST /logout` accepts (KC-AUTH-08).
      *
@@ -60,17 +28,12 @@ public data class TokenResponse(
      * call then reads the tokens under the **hyphenated** names `access-token`
      * and `refresh-token`. Measured, not inferred — see the divergence table in
      * `docs/CONTRACT.md`.
-     *
-     * The token's own snake_case fields are kept alongside the two hyphenated
-     * ones, so the request still works if the server is fixed to read what it
-     * documents.
      */
     @JsonIgnore
     public fun logoutPayload(): Map<String, Any?> =
         mapOf(
             "principal" to
                 buildMap {
-                    putAll(fields())
                     put("access-token", accessToken)
                     refreshToken?.let { put("refresh-token", it) }
                 },
