@@ -1,0 +1,134 @@
+# SirixDB Kotlin client — wire contract
+
+This is the specification this client is built and tested against. Every
+requirement has a stable ID; `src/test/kotlin` names each ID in the test that
+proves it, and `docs/REQUIREMENTS.md` carries the ID-to-test table.
+
+**Oracle.** `bundles/sirix-rest-api/src/main/resources/openapi.yaml` in the
+[`sirixdb/sirix`](https://github.com/sirixdb/sirix) repository, the route table
+in `io.sirix.rest.SirixVerticle` and the handlers under `io.sirix.rest.crud`.
+Where the two disagree, the handlers win and the divergence is recorded below as
+a server-side follow-up rather than copied into the client.
+
+Everything stated here as behaviour was additionally measured against a running
+`sirixdb/sirix:latest` server in `auth.mode=none`. The `src/integrationTest`
+suite re-measures it on demand (see `README.md`).
+
+---
+
+## 1. Transport and authentication
+
+| ID | Requirement |
+|---|---|
+| **KC-AUTH-01** | `POST /token` sends a JSON body with exactly `username` and `password`. `grant_type` is not part of `TokenRequest` and is not sent. |
+| **KC-AUTH-02** | The token response is Keycloak's, so its fields are **snake_case**: `access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`, `scope`. The client binds those names. |
+| **KC-AUTH-03** | `expires_in` and `refresh_token` are **absent** under `auth.mode=none`, which returns only `access_token`, `token_type`, `sub` and `preferred_username`. Decoding must succeed; a token without `expires_in` is treated as non-expiring, and one without `refresh_token` is renewed by re-authenticating. |
+| **KC-AUTH-04** | Token renewal posts `{"refresh_token": "<token>"}` to `POST /token`. |
+| **KC-AUTH-05** | Every data request carries `Authorization: Bearer <access_token>`. |
+| **KC-AUTH-06** | A server in `auth.mode=none` needs no credentials: an anonymous client sends **no** `Authorization` header and never calls `/token`. |
+| **KC-AUTH-07** | A cached, unexpired token is reused without a network call; an expired one is refreshed once. |
+| **KC-AUTH-08** | `POST /logout` sends the principal object returned by `POST /token`. |
+
+## 2. Server-level endpoints
+
+| ID | Requirement |
+|---|---|
+| **KC-SRV-01** | `GET /` returns `{"databases":[{"name":…,"type":…}]}`; `type` is the **lowercase** string `json` or `xml`, not a media type. |
+| **KC-SRV-02** | `resources` is present only with `withResources=true`; the field is therefore optional on the client type. |
+| **KC-SRV-03** | `POST /` executes a query. The body is `{"query":…}` plus optional `startResultSeqIndex`, `endResultSeqIndex`, `commitMessage`, `commitTimestamp`, `plan`, `planStage`. Absent fields are omitted, never sent as `null`. |
+| **KC-SRV-04** | A read query answers `{"rest":[…]}`; with `plan=true` the envelope is `{"results":{"rest":[…]},"plan":{…}}`. |
+| **KC-SRV-05** | `DELETE /` removes every database (204). |
+| **KC-SRV-06** | `GET /health`, `GET /metrics` and `GET /openapi.yaml` are unauthenticated and must be callable without a token. |
+
+## 3. Database-level endpoints
+
+| ID | Requirement |
+|---|---|
+| **KC-DB-01** | `PUT /{database}` creates a database. The `Content-Type` (`application/json` or `application/xml`) selects the type, the body is ignored and must still be a valid empty body, and the response is **201**. |
+| **KC-DB-02** | `GET /{database}` returns `{"resources":["…"]}` — a resource-name list, **not** a database-info object. |
+| **KC-DB-03** | `DELETE /{database}` returns 204. |
+| **KC-DB-04** | `POST /{database}` with `multipart/form-data` bulk-creates resources, one per part, each named after its part filename (extension included). `hashType` and `useDeweyIDs` apply to all parts. |
+
+## 4. Resource-level endpoints
+
+Every resource URL is `/{database}/{resource}` — the database segment is part of
+the path for reads, writes, deletes and `HEAD` alike.
+
+| ID | Requirement |
+|---|---|
+| **KC-RES-01** | `PUT /{database}/{resource}` stores the body as revision 1. Optional parameters: `hashType` (`NONE`\|`ROLLING`\|`POSTORDER`), `useDeweyIDs`, `commitMessage`, `commitTimestamp`. The server default is `NONE`; the client sends `hashType` only when asked to. |
+| **KC-RES-02** | `HEAD /{database}/{resource}` returns the target node's hash in `ETag`. `Accept` selects the JSON or XML pipeline and is required. |
+| **KC-RES-03** | The `ETag` is a **decimal** `Long` and may be negative. On a resource stored with `hashType=NONE` the header is **absent**, which the client reports as "no hash", distinct from "not found" (404). |
+| **KC-RES-04** | Read parameters, JSON unless noted: `nodeId` (int64), `maxLevel` (int64), `maxChildren` (int64), `numberOfNodes` (int64), `prettyPrint`, `withMetaData`, `nextTopLevelNodes` (int32), `startNodeKey` (int64), and the revision selectors `revision`, `revision-timestamp`, `start-revision`+`end-revision`, `start-revision-timestamp`+`end-revision-timestamp`. |
+| **KC-RES-05** | The pagination cursor parameter is **`startNodeKey`**. `lastTopLevelNodeKey` is never sent: the server rejects it with `400 "Query parameter 'lastTopLevelNodeKey' is no longer supported; use 'startNodeKey' instead."` |
+| **KC-RES-06** | `withMetaData` takes exactly `true`, `nodeKey` or `nodeKeyAndChildCount`. The handler matches those **values** case-sensitively, so `True` does not select the `nodeKey` or `nodeKeyAndChildCount` mode. |
+| **KC-RES-07** | `POST /{database}/{resource}` updates. `insert` is **required** for JSON (`400 "Insertion mode must be given."` otherwise) and is one of `asFirstChild`, `asLeftSibling`, `asRightSibling`. JSON has **no** `replace` mode (`400 "No enum constant …JsonInsertionMode.REPLACE"`); XML adds `replace` and defaults to it. |
+| **KC-RES-08** | Optimistic concurrency uses the **`If-Match`** request header (a request `ETag` header is the legacy form). It is required when the resource stores hashes and the target is not the document root. |
+| **KC-RES-09** | `DELETE /{database}/{resource}` removes the resource, or the `nodeId` subtree, under the same `If-Match` precondition. |
+| **KC-RES-10** | Selecting more than one revision wraps the body as `{"sirix":[{"revisionNumber":…,"revision":…}]}`. `revisionTimestamp` is **not** emitted inside that envelope, so it is optional on the client type. |
+| **KC-RES-11** | A paginated read returns a bare array for the first page (`startNodeKey` absent or `0`) and `{"value":[…]}` once `startNodeKey` is greater than 0. Both shapes decode to a list of records. |
+| **KC-RES-12** | `GET /{database}/{resource}?query=…` runs a resource-scoped query with `startResultSeqIndex`/`endResultSeqIndex`. |
+
+## 5. Versioning endpoints
+
+`history`, `diff` and `pathSummary` are registered with
+`produces("application/json")` only. Requesting them with
+`Accept: application/xml` matches no route and yields **404** — including for an
+XML database.
+
+| ID | Requirement |
+|---|---|
+| **KC-HIS-01** | `GET /{database}/{resource}/history` is always requested with `Accept: application/json`, whatever the database type. |
+| **KC-HIS-02** | History items are `{"revision":int,"revisionTimestamp":"<ISO-8601 instant>","author":string,"commitMessage":string}`, newest first. The field is `revision`, not `revisionNumber`. |
+| **KC-HIS-03** | History pagination is either `revisions=N` or `startRevision`+`endRevision` (both required together) — camelCase, unlike the hyphenated read-path revision parameters. |
+| **KC-DIF-01** | `GET /{database}/{resource}/diff` requires `first-revision` and `second-revision`, both **integers**, with `1 ≤ first < second`. `end-revision`, `first-revision-timestamp` and `end-revision-timestamp` are not diff parameters; sending them yields `400 "First and second revision must be specified."` |
+| **KC-DIF-02** | Optional diff parameters: `startNodeKey` (int64), `maxDepth` (int64), `include-data` (boolean). |
+| **KC-DIF-03** | The diff envelope is `{"database","resource","old-revision","new-revision","diffs":[…]}`; each entry holds exactly one of `insert`, `delete`, `update`, `replace`. |
+| **KC-PS-01** | `GET /{database}/{resource}/pathSummary` takes an optional `revision` and returns `{"pathSummary":[{"nodeKey","path","references","level"}]}`. |
+
+## 6. Errors
+
+| ID | Requirement |
+|---|---|
+| **KC-ERR-01** | Failures are `{"statusCode":<int>,"message":"<reason>"}` with `Content-Type: application/json`. The client raises an exception carrying the HTTP status, the server message and the raw body, instead of folding them into one opaque string. |
+| **KC-ERR-02** | 400/401/403/404 map to distinguishable exception types so callers can branch without string matching. |
+| **KC-ERR-03** | A 404 body is sometimes empty rather than the error envelope (`GET /{unknown-database}`), so decoding the envelope must be optional. |
+
+## 7. Types
+
+| ID | Requirement |
+|---|---|
+| **KC-TYP-01** | Node keys are `int64` on the wire and `Long` in the client. |
+| **KC-TYP-02** | A current server emits the node kinds `OBJECT`, `ARRAY`, the **fused** object members `OBJECT_NAMED_{OBJECT,ARRAY,STRING,NUMBER,BOOLEAN,NULL}`, and the values `STRING_VALUE`, `NUMBER_VALUE`, `BOOLEAN_VALUE`, `NULL_VALUE`. `openapi.yaml` also lists the legacy `OBJECT_KEY` and `OBJECT_*_VALUE` kinds, so the client models both sets, and an **unknown** kind must not fail decoding. |
+| **KC-TYP-03** | `metadata.hash` is a **16-character hex** string while the `ETag` header is the **same number in decimal**; they are not interchangeable as `If-Match` values. The hex form is unsigned, so it does not always fit a signed `Long` parse (`fb116d9324ebd299`), and the decimal `ETag` can be negative. The client exposes the conversion rather than letting callers guess. |
+| **KC-TYP-05** | In `withMetaData` output a fused member whose value is an object or array carries a **bare array** of child nodes as its `value` — there is no inner wrapper node for the container. |
+| **KC-TYP-04** | `diff` operation types are `jsonFragment`, `boolean`, `string`, `null`, `number`; `insertPosition` is `asFirstChild` or `asRightSibling`. |
+
+## 8. JSONiq store helpers
+
+`JsonStore` builds JSONiq by interpolation, so literals need escaping.
+
+| ID | Requirement |
+|---|---|
+| **KC-STO-01** | Database names, resource names and JSON payloads interpolated into a JSONiq string literal are escaped by doubling `'`, so a value containing a single quote cannot terminate the literal or inject an expression. |
+| **KC-STO-02** | `deleteFieldsByKey` and `deleteField` iterate the field list they declare; neither references an undeclared variable. |
+
+---
+
+## Known server-side divergences (not fixed here)
+
+Measured against `sirixdb/sirix:latest` (digest
+`sha256:563334f9…`, pulled 2026-12-04). These are reported upstream, not worked
+around in the client, because a workaround would outlive the defect.
+
+| # | Observation |
+|---|---|
+| S1 | `POST /{db}/{res}` on a hash-storing resource **without** `If-Match` answers `500 {"message":"Internal server error"}`. A *stale* `If-Match` correctly answers 400. The missing-header branch throws `IllegalStateException`, which the router's failure handler does not map. |
+| S2 | `insert=replace` on a JSON resource answers `400 "No enum constant io.sirix.rest.crud.json.JsonInsertionMode.REPLACE"` — the right status with an internal class name in the message. |
+| S3 | `GET /{db}/{unknown-resource}` answers `500 {"message":"Internal server error"}`; `openapi.yaml` documents 404 (`HEAD` on the same path does answer 404). |
+| S4 | `GET /{unknown-database}` answers 404 with an **empty** body instead of the documented error envelope. |
+| S5 | An updating query answers `{"rest":[]}`; `openapi.yaml` says updating queries return an empty body. |
+| S6 | `diff` entries carry a `path` field that `openapi.yaml`'s `DiffOperation` does not declare. |
+| S7 | `PUT /{db}/{res}` answers **201**; `openapi.yaml` documents 200. |
+| S8 | `openapi.yaml` advertises `info.version: 1.0.0-alpha22` while the served build is past beta7 (upstream `X2`). |
+| S9 | `openapi.yaml`'s `NodeMetadata.type` still lists the legacy `OBJECT_KEY`/`OBJECT_*_VALUE` kinds alongside the fused `OBJECT_NAMED_*` ones, without saying which a current server emits. |

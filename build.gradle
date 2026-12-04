@@ -1,54 +1,164 @@
 plugins {
-    id 'org.jetbrains.kotlin.jvm' version '1.7.20'
-    id 'application'
-    id 'idea'
+    alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.ktlint)
+    alias(libs.plugins.pitest)
     id 'java-library'
     id 'maven-publish'
-    id 'com.github.johnrengelman.shadow' version '7.1.2'
-    id 'org.jlleitschuh.gradle.ktlint' version '11.0.0'
+    id 'signing'
 }
 
-group = 'io.sirix.ktsirix'
-version = '1.0-SNAPSHOT'
+group = 'io.sirix'
+version = project.findProperty('version') == 'unspecified' ? '1.0.0-SNAPSHOT' : project.version
 
 repositories {
     mavenCentral()
 }
 
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+    withSourcesJar()
+    withJavadocJar()
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21
+    }
+}
+
 dependencies {
-    implementation 'org.jetbrains.kotlin:kotlin-stdlib-jdk8'
+    api libs.okhttp
+    api libs.jackson.databind
 
-    implementation 'ch.qos.logback:logback-classic:1.4.3'
-    implementation 'ch.qos.logback:logback-core:1.4.3'
-    implementation 'org.slf4j:slf4j-api:2.0.3'
+    implementation libs.jackson.module.kotlin
+    implementation libs.jackson.datatype.jsr310
+    implementation libs.slf4j.api
 
-    implementation 'com.squareup.okhttp3:okhttp:4.10.0'
+    testImplementation platform(libs.junit.bom)
+    testImplementation libs.junit.jupiter
+    testImplementation libs.assertk
+    testImplementation libs.okhttp.mockwebserver
+    testRuntimeOnly libs.junit.platform.launcher
+    testRuntimeOnly libs.logback.classic
 
-    implementation 'com.fasterxml.jackson.module:jackson-module-kotlin:2.13.4'
-    implementation 'com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.13.4'
-
-    testImplementation 'org.jetbrains.kotlin:kotlin-test'
-    testImplementation 'com.willowtreeapps.assertk:assertk-jvm:0.25'
-    testImplementation 'org.junit.jupiter:junit-jupiter-api:5.9.0'
-    testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:5.9.0'
-    testImplementation 'org.mockito:mockito-core:4.8.0'
-    testImplementation 'org.mockito.kotlin:mockito-kotlin:4.0.0'
+    pitest libs.pitest.junit5
 }
 
-test {
+// Integration tests talk to a real SirixDB server. They are a separate source
+// set so `test` stays hermetic and offline: `check` runs the contract tests
+// only, and `integrationTest` runs when SIRIX_IT_URL points at a server.
+sourceSets {
+    integrationTest {
+        kotlin.srcDir 'src/integrationTest/kotlin'
+        resources.srcDir 'src/integrationTest/resources'
+        compileClasspath += sourceSets.main.output + sourceSets.test.output
+        runtimeClasspath += sourceSets.main.output + sourceSets.test.output
+    }
+}
+
+configurations {
+    integrationTestImplementation.extendsFrom testImplementation
+    integrationTestRuntimeOnly.extendsFrom testRuntimeOnly
+}
+
+tasks.named('test', Test) {
     useJUnitPlatform()
+    testLogging {
+        events 'failed', 'skipped'
+        exceptionFormat = 'full'
+    }
 }
 
-ext['log4j2.version'] = '2.19.0'
-
-compileKotlin {
-    kotlinOptions.jvmTarget = '18'
+tasks.register('integrationTest', Test) {
+    description = 'Runs the contract suite against a real SirixDB server (SIRIX_IT_URL).'
+    group = 'verification'
+    testClassesDirs = sourceSets.integrationTest.output.classesDirs
+    classpath = sourceSets.integrationTest.runtimeClasspath
+    useJUnitPlatform()
+    shouldRunAfter tasks.named('test')
+    testLogging {
+        events 'failed', 'skipped'
+        exceptionFormat = 'full'
+    }
 }
 
-compileTestKotlin {
-    kotlinOptions.jvmTarget = '18'
+pitest {
+    junit5PluginVersion = libs.versions.pitestJunit5.get()
+    pitestVersion = libs.versions.pitest.get()
+    // Mutate the request-building and decoding logic the contract tests cover.
+    targetClasses = ['io.sirix.ktsirix.*']
+    excludedClasses = ['io.sirix.ktsirix.SirixHttpClientException*']
+    threads = 2
+    timestampedReports = false
+    outputFormats = ['HTML', 'XML']
+    mutators = ['DEFAULTS']
 }
 
-application {
-    mainClassName = 'io.sirix.ktsirix.MainKt'
+ktlint {
+    version = '1.5.0'
+    ignoreFailures = false
+    reporters {
+        reporter 'plain'
+        reporter 'checkstyle'
+    }
+}
+
+publishing {
+    publications {
+        maven(MavenPublication) {
+            from components.java
+            artifactId = 'sirix-kotlin-client'
+            pom {
+                name = 'SirixDB Kotlin client'
+                description = 'Kotlin/JVM client for the SirixDB REST API.'
+                url = 'https://github.com/sirixdb/sirix-kotlin-client'
+                licenses {
+                    license {
+                        name = 'BSD 3-Clause License'
+                        url = 'https://github.com/sirixdb/sirix-kotlin-client/blob/master/LICENSE'
+                    }
+                }
+                developers {
+                    developer {
+                        id = 'sirixdb'
+                        name = 'SirixDB'
+                        url = 'https://sirix.io'
+                    }
+                }
+                scm {
+                    url = 'https://github.com/sirixdb/sirix-kotlin-client'
+                    connection = 'scm:git:https://github.com/sirixdb/sirix-kotlin-client.git'
+                    developerConnection = 'scm:git:ssh://git@github.com/sirixdb/sirix-kotlin-client.git'
+                }
+            }
+        }
+    }
+    repositories {
+        maven {
+            name = 'mavenCentral'
+            url = version.toString().endsWith('SNAPSHOT')
+                ? 'https://central.sonatype.com/repository/maven-snapshots/'
+                : 'https://ossrh-staging-api.central.sonatype.com/service/local/staging/deploy/maven2/'
+            credentials {
+                username = providers.gradleProperty('centralUsername')
+                    .orElse(providers.environmentVariable('CENTRAL_USERNAME')).getOrElse('')
+                password = providers.gradleProperty('centralPassword')
+                    .orElse(providers.environmentVariable('CENTRAL_PASSWORD')).getOrElse('')
+            }
+        }
+    }
+}
+
+signing {
+    // Release signing is opt-in: it activates only when a key is supplied, so
+    // a plain `./gradlew build` never needs GPG material.
+    def signingKey = providers.environmentVariable('SIGNING_KEY').getOrElse('')
+    def signingPassword = providers.environmentVariable('SIGNING_PASSWORD').getOrElse('')
+    required { !signingKey.isEmpty() }
+    if (!signingKey.isEmpty()) {
+        useInMemoryPgpKeys(signingKey, signingPassword)
+        sign publishing.publications.maven
+    }
 }
