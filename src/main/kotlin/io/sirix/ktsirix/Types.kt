@@ -180,6 +180,19 @@ public data class NodeMetadata(
 }
 
 /**
+ * One page of top-level records, with the cursor for the next page (KC-RES-11).
+ *
+ * [nextStartNodeKey] is `null` when this is the last page.
+ */
+public data class RecordPage(
+    val records: List<MetadataNode>,
+    val nextStartNodeKey: Long?,
+) {
+    /** The records as plain documents, with the metadata wrapper stripped. */
+    public fun values(): List<JsonNode> = records.map(MetadataNode::toDocument)
+}
+
+/**
  * A node of a `withMetaData` read.
  *
  * For a fused object member whose value is an object or array, [value] is a
@@ -205,6 +218,41 @@ public data class MetadataNode(
         } else {
             value.map { DefaultObjectMapper.instance.treeToValue(it, MetadataNode::class.java) }
         }
+
+    /**
+     * This node as the document it describes, without the metadata.
+     *
+     * A `withMetaData` read is the only way to learn node keys, and node keys
+     * are what pagination and `If-Match` are expressed in — so a caller who
+     * needs either gets the whole tree wrapped and would otherwise have to
+     * unwrap it by hand. A member with a [key] makes an object field; one
+     * without makes an array element, which is how the server distinguishes
+     * the two containers.
+     *
+     * One case cannot be recovered: an empty object and an empty array both
+     * arrive as `[]`, and only [MetadataType.ALL] carries the [NodeMetadata.type]
+     * that tells them apart. Without it, an empty container stays `[]`.
+     */
+    public fun toDocument(): JsonNode {
+        val children = children()
+        if (children.isEmpty()) {
+            return if (metadata.type == NodeType.OBJECT || metadata.type == NodeType.OBJECT_NAMED_OBJECT) {
+                DefaultObjectMapper.instance.createObjectNode()
+            } else {
+                value
+            }
+        }
+
+        return if (children.all { it.key != null }) {
+            DefaultObjectMapper.instance.createObjectNode().apply {
+                children.forEach { set<JsonNode>(requireNotNull(it.key), it.toDocument()) }
+            }
+        } else {
+            DefaultObjectMapper.instance.createArrayNode().apply {
+                children.forEach { add(it.toDocument()) }
+            }
+        }
+    }
 }
 
 /**

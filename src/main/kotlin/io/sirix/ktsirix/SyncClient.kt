@@ -55,12 +55,12 @@ public class SyncClient(
         return decode(execute(request, "authentication"), "authentication", jacksonType())
     }
 
-    override fun logout(principal: Map<String, Any?>) {
+    override fun logout(payload: Map<String, Any?>) {
         val request =
             Request
                 .Builder()
                 .url(base.newBuilder().addPathSegment(LOGOUT_ENDPOINT).build())
-                .post(jsonBody(principal))
+                .post(jsonBody(payload))
                 .build()
         execute(request, "logout")
     }

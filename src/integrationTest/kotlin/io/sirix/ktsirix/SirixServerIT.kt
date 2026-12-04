@@ -12,10 +12,14 @@ import assertk.assertions.isNotEmpty
 import assertk.assertions.isNotNull
 import assertk.assertions.isNull
 import assertk.assertions.isTrue
+import io.sirix.ktsirix.util.DefaultObjectMapper
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
@@ -94,6 +98,23 @@ class SirixServerIT {
         assertThat(sirix.openApiSpecification()).contains("openapi:")
     }
 
+    @Test
+    @DisplayName("KC-AUTH-01, KC-AUTH-05, KC-AUTH-08: a real token round-trips and the session can be ended")
+    fun authenticatedSession() {
+        val user = System.getenv("SIRIX_IT_USER")
+        val password = System.getenv("SIRIX_IT_PASSWORD")
+        assumeTrue(
+            !user.isNullOrBlank() && !password.isNullOrBlank(),
+            "needs SIRIX_IT_USER/SIRIX_IT_PASSWORD, i.e. a Keycloak-backed server",
+        )
+
+        // Its own connection: logging out revokes the session, and the shared
+        // one is still needed by the rest of the suite.
+        val own = Sirix.connect(requireNotNull(serverUrl()), user, password, OkHttpClient())
+        assertThat(own.getInfo().map { it.name }).contains(databaseName)
+        own.logout()
+    }
+
     // ----------------------------------------------------------- listings ---
 
     @Test
@@ -163,6 +184,28 @@ class SirixServerIT {
     }
 
     @Test
+    @DisplayName("KC-RES-11: paging the whole resource with the returned cursor visits every record exactly once")
+    fun pagingVisitsEveryRecordOnce() {
+        // The property that matters is not the shape of one page but that the
+        // loop terminates and the pages partition the resource — which is
+        // precisely what the old cursor name broke.
+        val resource = database.getResource(HASHED)
+        val seen = mutableListOf<Int>()
+        var cursor: Long? = null
+        var pages = 0
+
+        do {
+            val page = resource.readRecordPage(nextTopLevelNodes = 3, startNodeKey = cursor)
+            page.values().forEach { seen += it.get("a").asInt() }
+            cursor = page.nextStartNodeKey
+            pages++
+        } while (cursor != null && pages < 10)
+
+        assertThat(seen).isEqualTo(listOf(1, 2, 3, 4))
+        assertThat(pages).isEqualTo(2)
+    }
+
+    @Test
     @DisplayName("KC-RES-05: the pre-1.0 cursor name is rejected by the server, so it must never be sent")
     fun legacyCursorNameIsRejected() {
         // The reason the rename matters, measured rather than asserted from
@@ -170,7 +213,13 @@ class SirixServerIT {
         // and before the server started rejecting it, it silently got page one
         // again, forever.
         val url = "${serverUrl()}/$databaseName/$HASHED?nextTopLevelNodes=2&lastTopLevelNodeKey=4"
-        OkHttpClient().newCall(Request.Builder().url(url).build()).execute().use { response ->
+        val request =
+            Request
+                .Builder()
+                .url(url)
+                .apply { bearerToken()?.let { header("Authorization", "Bearer $it") } }
+                .build()
+        OkHttpClient().newCall(request).execute().use { response ->
             assertThat(response.code).isEqualTo(400)
             assertThat(response.body.string()).contains("lastTopLevelNodeKey")
         }
@@ -493,6 +542,34 @@ class SirixServerIT {
             assertThat(empty.listResources()).isEmpty()
         } finally {
             empty.delete()
+        }
+    }
+
+    /**
+     * A token for the raw request above, or `null` against a server in
+     * `auth.mode=none`.
+     *
+     * The client's own types deliberately cannot build a request with a
+     * parameter they refuse to send, so the one check that the server rejects
+     * the pre-1.0 cursor name has to bypass them — and against a Keycloak-backed
+     * server a bypassed request still needs a credential, or the 401 hides the
+     * 400 the test is about.
+     */
+    private fun bearerToken(): String? {
+        val user = System.getenv("SIRIX_IT_USER")
+        val password = System.getenv("SIRIX_IT_PASSWORD")
+        if (user.isNullOrBlank() || password.isNullOrBlank()) return null
+
+        val body = """{"username":"$user","password":"$password"}"""
+        val request =
+            Request
+                .Builder()
+                .url("${serverUrl()}/token")
+                .post(body.toRequestBody("application/json".toMediaType()))
+                .build()
+        OkHttpClient().newCall(request).execute().use { response ->
+            val payload = DefaultObjectMapper.instance.readTree(response.body.string())
+            return requireNotNull(payload.get("access_token")?.asText()) { "no access_token in $payload" }
         }
     }
 

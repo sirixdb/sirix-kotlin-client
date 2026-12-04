@@ -53,12 +53,22 @@ public class AuthenticationManager private constructor(
         }
     }
 
-    /** `POST /logout` — revokes the current token, if there is one, and forgets it. */
+    /**
+     * `POST /logout` — revokes the current token, if there is one, and forgets
+     * it.
+     *
+     * A token with no refresh token is not revocable: the server revokes both
+     * tokens and fails the request when the refresh token is missing, which is
+     * exactly the token an `auth.mode=none` server issues. There is no session
+     * to end in that mode, so the token is forgotten locally and no request is
+     * sent.
+     */
     public fun logout() {
         synchronized(lock) {
             val current = accessToken ?: return
             accessToken = null
-            credentials?.client?.logout(current.principal)
+            if (current.refreshToken == null) return
+            credentials?.client?.logout(current.logoutPayload)
         }
     }
 

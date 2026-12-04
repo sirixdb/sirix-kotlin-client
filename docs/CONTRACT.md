@@ -1,8 +1,10 @@
 # SirixDB Kotlin client — wire contract
 
 This is the specification this client is built and tested against. Every
-requirement has a stable ID; `src/test/kotlin` names each ID in the test that
-proves it, and `docs/REQUIREMENTS.md` carries the ID-to-test table.
+requirement has a stable ID, and every test names the IDs it proves in its
+display name, so the mapping is `./gradlew test --info` rather than a table that
+would go stale. `RequirementCoverageTest` fails the build if a requirement here
+has no test, or if a test names a requirement that is not here.
 
 **Oracle.** `bundles/sirix-rest-api/src/main/resources/openapi.yaml` in the
 [`sirixdb/sirix`](https://github.com/sirixdb/sirix) repository, the route table
@@ -11,8 +13,10 @@ Where the two disagree, the handlers win and the divergence is recorded below as
 a server-side follow-up rather than copied into the client.
 
 Everything stated here as behaviour was additionally measured against a running
-`sirixdb/sirix:latest` server in `auth.mode=none`. The `src/integrationTest`
-suite re-measures it on demand (see `README.md`).
+`sirixdb/sirix:latest` server — in `auth.mode=none`, and the authentication
+rules also against the same image behind the Keycloak realm the server
+repository's `docker-compose.yml` brings up. The `src/integrationTest` suite
+re-measures it on demand (see `README.md`).
 
 ---
 
@@ -22,12 +26,12 @@ suite re-measures it on demand (see `README.md`).
 |---|---|
 | **KC-AUTH-01** | `POST /token` sends a JSON body with exactly `username` and `password`. `grant_type` is not part of `TokenRequest` and is not sent. |
 | **KC-AUTH-02** | The token response is Keycloak's, so its fields are **snake_case**: `access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`, `scope`. The client binds those names. |
-| **KC-AUTH-03** | `expires_in` and `refresh_token` are **absent** under `auth.mode=none`, which returns only `access_token`, `token_type`, `sub` and `preferred_username`. Decoding must succeed; a token without `expires_in` is treated as non-expiring, and one without `refresh_token` is renewed by re-authenticating. |
+| **KC-AUTH-03** | Only `access_token` is always present, so every other field is optional. Measured: `auth.mode=none` answers `access_token`, `token_type`, `sub`, `preferred_username` — no `expires_in`, no `refresh_token`; Keycloak answers `access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`, `scope`, `session_state`, `not-before-policy` — no `sub`, no `preferred_username`. Neither mode is a subset of the other, so a required field in either place makes the client unusable in the other. A token without `expires_in` is treated as non-expiring; one without `refresh_token` is renewed by re-authenticating. |
 | **KC-AUTH-04** | Token renewal posts `{"refresh_token": "<token>"}` to `POST /token`. |
 | **KC-AUTH-05** | Every data request carries `Authorization: Bearer <access_token>`. |
 | **KC-AUTH-06** | A server in `auth.mode=none` needs no credentials: an anonymous client sends **no** `Authorization` header and never calls `/token`. |
 | **KC-AUTH-07** | A cached, unexpired token is reused without a network call; an expired one is refreshed once. |
-| **KC-AUTH-08** | `POST /logout` sends the principal object returned by `POST /token`. |
+| **KC-AUTH-08** | `POST /logout` sends `{"principal": {…}}` — a Vert.x `User` envelope — whose object carries the tokens under the hyphenated names `access-token` and `refresh-token` as well as the token's own snake_case fields. Posting the token object itself, as `openapi.yaml` instructs, answers `400 "Invalid logout payload."`, and omitting the refresh token answers `500 "Cannot revoke null token"` (divergence S11). A token with no refresh token is therefore not revocable, and the client ends such a session locally without a request. |
 
 ## 2. Server-level endpoints
 
@@ -132,3 +136,5 @@ around in the client, because a workaround would outlive the defect.
 | S7 | `PUT /{db}/{res}` answers **201**; `openapi.yaml` documents 200. |
 | S8 | `openapi.yaml` advertises `info.version: 1.0.0-alpha22` while the served build is past beta7 (upstream `X2`). |
 | S9 | `openapi.yaml`'s `NodeMetadata.type` still lists the legacy `OBJECT_KEY`/`OBJECT_*_VALUE` kinds alongside the fused `OBJECT_NAMED_*` ones, without saying which a current server emits. |
+| S10 | `POST /token` with a wrong password answers `500 {"message":"Internal server error"}`; `openapi.yaml` documents 401. Measured against the Keycloak-backed stack. A client cannot tell a bad credential from a broken server, so it cannot sensibly decide whether to retry. |
+| S11 | `POST /logout` does not accept the body `openapi.yaml` documents. The description says to post "the JSON object previously returned by `POST /token`"; the handler runs it through Vert.x's `UserConverter.decode`, so it must be `{"principal":{…}}`, and `OAuth2Auth.revoke` then reads `access-token` and `refresh-token` — hyphenated, not the snake_case names the token actually has. Measured: the documented body answers 400, `{"principal":<token>}` answers `500 "Cannot revoke null token"`, and `{"principal":{"access-token":…,"refresh-token":…}}` answers 200. A client cannot derive the working shape from the specification. |

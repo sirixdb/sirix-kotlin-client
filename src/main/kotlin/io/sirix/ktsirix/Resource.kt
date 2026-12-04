@@ -135,6 +135,45 @@ public class Resource(
         return if (records.isArray) records.toList() else listOf(records)
     }
 
+    /**
+     * One page of top-level records together with the cursor for the next page
+     * (KC-RES-11).
+     *
+     * The cursor the server wants is the node key of the last record on the
+     * page, and a plain record carries no node key — so paging means asking for
+     * the keys as well, which is what this does. [RecordPage.nextStartNodeKey]
+     * is `null` on the last page, which is the loop's termination condition:
+     *
+     * ```kotlin
+     * var cursor: Long? = null
+     * do {
+     *     val page = resource.readRecordPage(nextTopLevelNodes = 100, startNodeKey = cursor)
+     *     page.records.forEach { handle(it.value) }
+     *     cursor = page.nextStartNodeKey
+     * } while (cursor != null)
+     * ```
+     */
+    public fun readRecordPage(
+        nextTopLevelNodes: Int,
+        startNodeKey: Long? = null,
+        revision: Revision? = null,
+    ): RecordPage {
+        require(nextTopLevelNodes > 0) { "nextTopLevelNodes must be positive, not $nextTopLevelNodes" }
+        val records =
+            readRecords(
+                nextTopLevelNodes = nextTopLevelNodes,
+                startNodeKey = startNodeKey,
+                revision = revision,
+                metadataType = MetadataType.KEY,
+            ).map { mapper.treeToValue(it, MetadataNode::class.java) }
+
+        // A short page is the last one. A full page may or may not be, and the
+        // server says nothing either way, so the next call decides: it comes
+        // back empty and the loop ends one request later.
+        val cursor = if (records.size < nextTopLevelNodes) null else records.last().metadata.nodeKey
+        return RecordPage(records, cursor)
+    }
+
     /** A read with [MetadataType.ALL], decoded into the metadata-wrapped node tree. */
     public fun readMetadata(
         nodeId: Long? = null,

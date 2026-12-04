@@ -16,8 +16,7 @@ import java.time.Instant
  * `expires_in` or `refresh_token` at all (KC-AUTH-03).
  *
  * Unrecognised fields are kept in [additionalFields] so the whole principal can
- * be handed back to `POST /logout`, which expects the object it issued
- * (KC-AUTH-08).
+ * be handed back to `POST /logout` (KC-AUTH-08).
  */
 public data class TokenResponse(
     @JsonProperty("access_token") val accessToken: String,
@@ -38,9 +37,9 @@ public data class TokenResponse(
         additionalFields[name] = value
     }
 
-    /** The principal as the server sent it, for `POST /logout`. */
+    /** The token's fields as the server sent them. */
     @JsonIgnore
-    public fun principal(): Map<String, Any?> =
+    public fun fields(): Map<String, Any?> =
         buildMap {
             put("access_token", accessToken)
             tokenType?.let { put("token_type", it) }
@@ -51,6 +50,32 @@ public data class TokenResponse(
             putAll(additionalFields)
         }
 
+    /**
+     * The body `POST /logout` accepts (KC-AUTH-08).
+     *
+     * `openapi.yaml` says to post "the JSON object previously returned by
+     * `POST /token`", and a current server answers that with
+     * `400 "Invalid logout payload."`: the handler decodes the body as a
+     * Vert.x `User`, so it has to be wrapped in `principal`, and the revoke
+     * call then reads the tokens under the **hyphenated** names `access-token`
+     * and `refresh-token`. Measured, not inferred — see the divergence table in
+     * `docs/CONTRACT.md`.
+     *
+     * The token's own snake_case fields are kept alongside the two hyphenated
+     * ones, so the request still works if the server is fixed to read what it
+     * documents.
+     */
+    @JsonIgnore
+    public fun logoutPayload(): Map<String, Any?> =
+        mapOf(
+            "principal" to
+                buildMap {
+                    putAll(fields())
+                    put("access-token", accessToken)
+                    refreshToken?.let { put("refresh-token", it) }
+                },
+        )
+
     internal fun toAccessToken(now: Instant = Instant.now()): AccessToken =
         AccessToken(
             value = accessToken,
@@ -60,7 +85,7 @@ public data class TokenResponse(
             // endpoint state to refresh.
             expirationTime = expiresIn?.let { now.plusSeconds(it) },
             refreshToken = refreshToken,
-            principal = principal(),
+            logoutPayload = logoutPayload(),
         )
 }
 
@@ -69,7 +94,7 @@ internal data class AccessToken(
     val value: String,
     val expirationTime: Instant?,
     val refreshToken: String?,
-    val principal: Map<String, Any?>,
+    val logoutPayload: Map<String, Any?>,
 ) {
     /**
      * Whether the token is still safe to send.

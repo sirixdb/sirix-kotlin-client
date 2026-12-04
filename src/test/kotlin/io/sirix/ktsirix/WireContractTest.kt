@@ -14,6 +14,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
+import okhttp3.OkHttpClient
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.BeforeEach
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 
 /**
  * The contract suite: every test names the requirement from `docs/CONTRACT.md`
@@ -51,9 +53,20 @@ class WireContractTest {
 
     private fun host(): String = server.url("/").toString().removeSuffix("/")
 
-    private fun client(): SyncClient = SyncClient(host())
+    /**
+     * The next request the server recorded, or a failure.
+     *
+     * Unbounded `takeRequest()` waits forever, so a change that stops the
+     * client from sending a request turns this suite from red into hung — and a
+     * hung suite reports nothing at all. Every wait here is bounded.
+     */
+    private fun nextRequest(): RecordedRequest =
+        server.takeRequest(2, TimeUnit.SECONDS)
+            ?: error("The client sent no request within 2s, but the test expected one.")
 
-    private fun sirix(): Sirix = Sirix.connectAnonymously(host())
+    private fun client(): SyncClient = SyncClient(host(), HTTP)
+
+    private fun sirix(): Sirix = Sirix.connectAnonymously(host(), HTTP)
 
     private fun resource(
         dbName: String = DB,
@@ -78,7 +91,7 @@ class WireContractTest {
             server.enqueue(json(TOKEN_KEYCLOAK))
             AuthenticationManager(USER, PASSWORD, client()).getAccessToken()
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("POST")
             assertThat(request.url.encodedPath).isEqualTo("/token")
             val body = request.bodyAsString()
@@ -122,8 +135,8 @@ class WireContractTest {
             assertThat(manager.getAccessToken()).isEqualTo("expiring-token")
             assertThat(manager.getAccessToken()).isEqualTo("keycloak-access-token")
 
-            server.takeRequest()
-            val refresh = server.takeRequest()
+            nextRequest()
+            val refresh = nextRequest()
             assertThat(refresh.url.encodedPath).isEqualTo("/token")
             assertThat(refresh.bodyAsString()).isEqualTo("""{"refresh_token":"first-refresh-token"}""")
         }
@@ -137,8 +150,8 @@ class WireContractTest {
             manager.getAccessToken()
             manager.getAccessToken()
 
-            server.takeRequest()
-            val second = server.takeRequest()
+            nextRequest()
+            val second = nextRequest()
             assertThat(second.bodyAsString()).contains(""""username":"$USER"""")
         }
 
@@ -150,8 +163,8 @@ class WireContractTest {
             val client = client()
             Sirix(client, AuthenticationManager(USER, PASSWORD, client)).getInfo(withResources = false)
 
-            server.takeRequest()
-            assertThat(server.takeRequest().headers["Authorization"]).isEqualTo("Bearer keycloak-access-token")
+            nextRequest()
+            assertThat(nextRequest().headers["Authorization"]).isEqualTo("Bearer keycloak-access-token")
         }
 
         @Test
@@ -161,7 +174,7 @@ class WireContractTest {
             val sirix = sirix()
             assertThat(sirix.getInfo(withResources = false)).isEmpty()
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.url.encodedPath).isEqualTo("/")
             assertThat(request.headers["Authorization"]).isNull()
             assertThat(server.requestCount).isEqualTo(1)
@@ -178,9 +191,9 @@ class WireContractTest {
         }
 
         @Test
-        @DisplayName("KC-AUTH-08: POST /logout sends the principal the server issued")
-        fun logoutSendsPrincipal() {
-            server.enqueue(json(TOKEN_AUTH_MODE_NONE))
+        @DisplayName("KC-AUTH-08: POST /logout sends a principal envelope with the hyphenated token names")
+        fun logoutSendsPrincipalEnvelope() {
+            server.enqueue(json(TOKEN_KEYCLOAK))
             server.enqueue(json("""{"databases":[]}"""))
             server.enqueue(MockResponse.Builder().code(200).build())
             val client = client()
@@ -188,14 +201,38 @@ class WireContractTest {
             sirix.getInfo(withResources = false)
             sirix.logout()
 
-            server.takeRequest()
-            server.takeRequest()
-            val logout = server.takeRequest()
+            nextRequest()
+            nextRequest()
+            val logout = nextRequest()
             assertThat(logout.method).isEqualTo("POST")
             assertThat(logout.url.encodedPath).isEqualTo("/logout")
-            val body = MAPPER.readTree(logout.bodyAsString())
-            assertThat(body.get("access_token").asText()).isEqualTo("auth-mode-none")
-            assertThat(body.get("preferred_username").asText()).isEqualTo("admin")
+
+            val principal = MAPPER.readTree(logout.bodyAsString()).get("principal")
+            // What the server's revoke call actually reads.
+            assertThat(principal.get("access-token").asText()).isEqualTo("keycloak-access-token")
+            assertThat(principal.get("refresh-token").asText()).isEqualTo("keycloak-refresh-token")
+            // Kept so the request survives the server being fixed to read what
+            // `openapi.yaml` documents.
+            assertThat(principal.get("access_token").asText()).isEqualTo("keycloak-access-token")
+        }
+
+        @Test
+        @DisplayName("KC-AUTH-08: a token with no refresh token is not revocable, so no request is sent")
+        fun logoutWithoutRefreshTokenSendsNothing() {
+            server.enqueue(json(TOKEN_AUTH_MODE_NONE))
+            server.enqueue(json("""{"databases":[]}"""))
+            val client = client()
+            val sirix = Sirix(client, AuthenticationManager(USER, PASSWORD, client))
+            sirix.getInfo(withResources = false)
+            nextRequest()
+            nextRequest()
+
+            sirix.logout()
+
+            // The server revokes both tokens and fails the whole request when
+            // the refresh token is missing, so sending it would only produce a
+            // 500. There is no server-side session to end either.
+            assertThat(server.requestCount).isEqualTo(2)
         }
 
         @Test
@@ -221,7 +258,7 @@ class WireContractTest {
             assertThat(databases[0].name).isEqualTo("mydb")
             assertThat(databases[0].type).isEqualTo(DbType.JSON)
             assertThat(databases[0].resources).isEqualTo(listOf("orders"))
-            assertThat(server.takeRequest().url.queryParameter("withResources")).isEqualTo("true")
+            assertThat(nextRequest().url.queryParameter("withResources")).isEqualTo("true")
         }
 
         @Test
@@ -238,7 +275,7 @@ class WireContractTest {
             val databases = sirix().getInfo(withResources = false)
 
             assertThat(databases[0].resources).isNull()
-            assertThat(server.takeRequest().url.queryParameter("withResources")).isNull()
+            assertThat(nextRequest().url.queryParameter("withResources")).isNull()
         }
 
         @Test
@@ -247,7 +284,7 @@ class WireContractTest {
             server.enqueue(json("""{"rest":[2]}"""))
             sirix().query("1+1")
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("POST")
             assertThat(request.url.encodedPath).isEqualTo("/")
             assertThat(request.bodyAsString()).isEqualTo("""{"query":"1+1"}""")
@@ -265,7 +302,7 @@ class WireContractTest {
                 commitTimestamp = Instant.parse("2024-01-09T15:30:00Z"),
             )
 
-            val body = MAPPER.readTree(server.takeRequest().bodyAsString())
+            val body = MAPPER.readTree(nextRequest().bodyAsString())
             assertThat(body.get("startResultSeqIndex").asLong()).isEqualTo(1L)
             assertThat(body.get("endResultSeqIndex").asLong()).isEqualTo(2L)
             assertThat(body.get("commitMessage").asText()).isEqualTo("bulk load")
@@ -290,7 +327,7 @@ class WireContractTest {
 
             assertThat(answer.results.rest).hasSize(1)
             assertThat(answer.plan).isNotNull()
-            val body = MAPPER.readTree(server.takeRequest().bodyAsString())
+            val body = MAPPER.readTree(nextRequest().bodyAsString())
             assertThat(body.get("plan").asBoolean()).isTrue()
             assertThat(body.get("planStage").asText()).isEqualTo("optimized")
         }
@@ -301,7 +338,7 @@ class WireContractTest {
             server.enqueue(MockResponse.Builder().code(204).build())
             sirix().deleteAll()
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("DELETE")
             assertThat(request.url.encodedPath).isEqualTo("/")
         }
@@ -311,7 +348,7 @@ class WireContractTest {
         fun observabilityEndpoints() {
             server.enqueue(json("""{"status":"UP"}"""))
             assertThat(sirix().health()).isEqualTo("""{"status":"UP"}""")
-            assertThat(server.takeRequest().url.encodedPath).isEqualTo("/health")
+            assertThat(nextRequest().url.encodedPath).isEqualTo("/health")
 
             server.enqueue(
                 MockResponse
@@ -321,7 +358,7 @@ class WireContractTest {
                     .build(),
             )
             assertThat(sirix().metrics()).contains("# HELP")
-            assertThat(server.takeRequest().url.encodedPath).isEqualTo("/metrics")
+            assertThat(nextRequest().url.encodedPath).isEqualTo("/metrics")
 
             server.enqueue(
                 MockResponse
@@ -331,7 +368,7 @@ class WireContractTest {
                     .build(),
             )
             assertThat(sirix().openApiSpecification()).contains("openapi: 3.1.0")
-            assertThat(server.takeRequest().url.encodedPath).isEqualTo("/openapi.yaml")
+            assertThat(nextRequest().url.encodedPath).isEqualTo("/openapi.yaml")
         }
     }
 
@@ -346,7 +383,7 @@ class WireContractTest {
             server.enqueue(MockResponse.Builder().code(201).build())
             sirix().database(DB, DbType.JSON).create()
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("PUT")
             assertThat(request.url.encodedPath).isEqualTo("/$DB")
             assertThat(request.headers["Content-Type"]).isNotNull()
@@ -360,7 +397,7 @@ class WireContractTest {
             server.enqueue(MockResponse.Builder().code(201).build())
             sirix().database(DB, DbType.XML).create()
 
-            assertThat(server.takeRequest().headers["Content-Type"]!!).contains("application/xml")
+            assertThat(nextRequest().headers["Content-Type"]!!).contains("application/xml")
         }
 
         @Test
@@ -370,7 +407,7 @@ class WireContractTest {
             val resources = sirix().database(DB, DbType.JSON).listResources()
 
             assertThat(resources).isEqualTo(listOf("orders", "customers"))
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("GET")
             assertThat(request.url.encodedPath).isEqualTo("/$DB")
         }
@@ -381,7 +418,7 @@ class WireContractTest {
             server.enqueue(MockResponse.Builder().code(204).build())
             sirix().database(DB, DbType.JSON).delete()
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("DELETE")
             assertThat(request.url.encodedPath).isEqualTo("/$DB")
         }
@@ -395,7 +432,7 @@ class WireContractTest {
                 CreateOptions(hashType = HashType.ROLLING, useDeweyIDs = true),
             )
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("POST")
             assertThat(request.url.encodedPath).isEqualTo("/$DB")
             assertThat(request.url.queryParameter("hashType")).isEqualTo("ROLLING")
@@ -420,7 +457,7 @@ class WireContractTest {
             server.enqueue(json("""{"a":1}"""))
             resource().create("""{"a":1}""")
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("PUT")
             assertThat(request.url.encodedPath).isEqualTo("/$DB/$RES")
             assertThat(request.url.queryParameter("hashType")).isNull()
@@ -440,7 +477,7 @@ class WireContractTest {
                 commitTimestamp = Instant.parse("2024-01-09T15:30:00Z"),
             )
 
-            val url = server.takeRequest().url
+            val url = nextRequest().url
             assertThat(url.queryParameter("hashType")).isEqualTo("ROLLING")
             assertThat(url.queryParameter("useDeweyIDs")).isEqualTo("true")
             assertThat(url.queryParameter("commitMessage")).isEqualTo("initial load")
@@ -460,7 +497,7 @@ class WireContractTest {
             val hash = resource().nodeHash(2L)
 
             assertThat(hash).isEqualTo(1835046745825206430L)
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("HEAD")
             assertThat(request.url.encodedPath).isEqualTo("/$DB/$RES")
             assertThat(request.url.queryParameter("nodeId")).isEqualTo("2")
@@ -473,7 +510,7 @@ class WireContractTest {
             server.enqueue(MockResponse.Builder().code(200).build())
             resource(type = DbType.XML).nodeHash()
 
-            assertThat(server.takeRequest().headers["Accept"]).isEqualTo("application/xml")
+            assertThat(nextRequest().headers["Accept"]).isEqualTo("application/xml")
         }
 
         @Test
@@ -541,7 +578,7 @@ class WireContractTest {
                 prettyPrint = true,
             )
 
-            val url = server.takeRequest().url
+            val url = nextRequest().url
             assertThat(url.encodedPath).isEqualTo("/$DB/$RES")
             assertThat(url.queryParameter("nodeId")).isEqualTo("7")
             assertThat(url.queryParameter("maxLevel")).isEqualTo("3")
@@ -556,7 +593,7 @@ class WireContractTest {
             server.enqueue(json("[]"))
             resource().read()
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.url.querySize).isEqualTo(0)
             assertThat(request.target).isEqualTo("/$DB/$RES")
         }
@@ -566,12 +603,12 @@ class WireContractTest {
         fun readSingleRevision() {
             server.enqueue(json("[]"))
             resource().read(revision = Revision.of(2))
-            assertThat(server.takeRequest().url.queryParameter("revision")).isEqualTo("2")
+            assertThat(nextRequest().url.queryParameter("revision")).isEqualTo("2")
 
             server.enqueue(json("[]"))
             val at = Instant.parse("2024-01-09T15:30:00Z")
             resource().read(revision = Revision.at(at))
-            assertThat(server.takeRequest().url.queryParameter("revision-timestamp")).isEqualTo("2024-01-09T15:30:00Z")
+            assertThat(nextRequest().url.queryParameter("revision-timestamp")).isEqualTo("2024-01-09T15:30:00Z")
         }
 
         @Test
@@ -580,7 +617,7 @@ class WireContractTest {
             server.enqueue(json("""{"sirix":[]}"""))
             resource().read(revisionRange = Revision.of(1) to Revision.of(3))
 
-            val url = server.takeRequest().url
+            val url = nextRequest().url
             assertThat(url.queryParameter("start-revision")).isEqualTo("1")
             assertThat(url.queryParameter("end-revision")).isEqualTo("3")
         }
@@ -593,7 +630,7 @@ class WireContractTest {
             val to = Instant.parse("2024-01-10T08:00:00Z")
             resource().read(revisionRange = Revision.at(from) to Revision.at(to))
 
-            val url = server.takeRequest().url
+            val url = nextRequest().url
             assertThat(url.queryParameter("start-revision-timestamp")).isEqualTo("2024-01-09T15:30:00Z")
             assertThat(url.queryParameter("end-revision-timestamp")).isEqualTo("2024-01-10T08:00:00Z")
         }
@@ -604,7 +641,7 @@ class WireContractTest {
             server.enqueue(json("""{"value":[]}"""))
             resource().read(nextTopLevelNodes = 10, startNodeKey = 5L)
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.url.queryParameter("nextTopLevelNodes")).isEqualTo("10")
             assertThat(request.url.queryParameter("startNodeKey")).isEqualTo("5")
             assertThat(request.url.queryParameterNames).doesNotContain("lastTopLevelNodeKey")
@@ -621,7 +658,7 @@ class WireContractTest {
             ).forEach { (type, wireValue) ->
                 server.enqueue(json("[]"))
                 resource().read(metadataType = type)
-                assertThat(server.takeRequest().url.queryParameter("withMetaData")).isEqualTo(wireValue)
+                assertThat(nextRequest().url.queryParameter("withMetaData")).isEqualTo(wireValue)
             }
         }
 
@@ -630,13 +667,88 @@ class WireContractTest {
         fun paginatedShapes() {
             server.enqueue(json("""[{"a":1},{"a":2}]"""))
             assertThat(resource().readRecords(nextTopLevelNodes = 2)).hasSize(2)
-            assertThat(server.takeRequest().url.queryParameter("startNodeKey")).isNull()
+            assertThat(nextRequest().url.queryParameter("startNodeKey")).isNull()
 
             server.enqueue(json("""{"value":[{"a":3},{"a":4}]}"""))
             val page2 = resource().readRecords(nextTopLevelNodes = 2, startNodeKey = 4L)
             assertThat(page2).hasSize(2)
             assertThat(page2[0].get("a").asInt()).isEqualTo(3)
-            assertThat(server.takeRequest().url.queryParameter("startNodeKey")).isEqualTo("4")
+            assertThat(nextRequest().url.queryParameter("startNodeKey")).isEqualTo("4")
+        }
+
+        @Test
+        @DisplayName("KC-RES-11: a record page carries the cursor for the next page")
+        fun recordPageCursor() {
+            // A full page: the cursor is the last record's node key, and the
+            // page asks for the keys it needs to produce it.
+            server.enqueue(
+                json(
+                    """{"metadata":{"nodeKey":1},"value":[
+                        {"metadata":{"nodeKey":2},"value":{"a":1}},
+                        {"metadata":{"nodeKey":4},"value":{"a":2}}]}""",
+                ),
+            )
+            val first = resource().readRecordPage(nextTopLevelNodes = 2)
+
+            assertThat(first.records).hasSize(2)
+            assertThat(first.records[0].metadata.nodeKey).isEqualTo(2L)
+            assertThat(first.nextStartNodeKey).isEqualTo(4L)
+            val request = nextRequest()
+            assertThat(request.url.queryParameter("withMetaData")).isEqualTo("nodeKey")
+            assertThat(request.url.queryParameter("nextTopLevelNodes")).isEqualTo("2")
+
+            // A short page is the last one, so the loop ends.
+            server.enqueue(json("""{"value":[{"metadata":{"nodeKey":6},"value":{"a":3}}]}"""))
+            val last = resource().readRecordPage(nextTopLevelNodes = 2, startNodeKey = 4L)
+
+            assertThat(last.records).hasSize(1)
+            assertThat(last.nextStartNodeKey).isNull()
+            assertThat(nextRequest().url.queryParameter("startNodeKey")).isEqualTo("4")
+        }
+
+        @Test
+        @DisplayName("KC-TYP-05: a metadata tree unwraps back to the document it describes")
+        fun metadataUnwraps() {
+            // Shapes copied from a live server: a member with a key is an
+            // object field, one without is an array element.
+            val body =
+                """{"metadata":{"nodeKey":1,"type":"ARRAY"},"value":[
+                    {"metadata":{"nodeKey":2,"type":"OBJECT"},"value":[
+                        {"key":"a","metadata":{"nodeKey":3,"type":"OBJECT_NAMED_NUMBER"},"value":1},
+                        {"key":"tags","metadata":{"nodeKey":4,"type":"OBJECT_NAMED_ARRAY"},"value":[
+                            {"metadata":{"nodeKey":5,"type":"STRING_VALUE"},"value":"x"},
+                            {"metadata":{"nodeKey":6,"type":"STRING_VALUE"},"value":"y"}]},
+                        {"key":"empty","metadata":{"nodeKey":7,"type":"OBJECT_NAMED_OBJECT"},"value":[]}]}]}"""
+            server.enqueue(json(body))
+
+            val document = resource().readMetadata().toDocument()
+
+            assertThat(MAPPER.writeValueAsString(document))
+                .isEqualTo("""[{"a":1,"tags":["x","y"],"empty":{}}]""")
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-TYP-05: without the node type an empty container cannot be told apart, and stays an array")
+        fun metadataUnwrapsWithoutTypes() {
+            server.enqueue(json("""{"metadata":{"nodeKey":1},"value":[{"key":"a","metadata":{"nodeKey":2},"value":[]}]}"""))
+
+            val document = resource().readMetadata(metadataType = MetadataType.KEY).toDocument()
+
+            assertThat(MAPPER.writeValueAsString(document)).isEqualTo("""{"a":[]}""")
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-RES-11: an empty page ends the loop and a non-positive page size is refused")
+        fun recordPageEdges() {
+            server.enqueue(json("""{"value":[]}"""))
+            val empty = resource().readRecordPage(nextTopLevelNodes = 2, startNodeKey = 6L)
+            assertThat(empty.records).isEmpty()
+            assertThat(empty.nextStartNodeKey).isNull()
+            nextRequest()
+
+            assertThrows(IllegalArgumentException::class.java) { resource().readRecordPage(nextTopLevelNodes = 0) }
         }
 
         @Test
@@ -693,7 +805,7 @@ class WireContractTest {
                 ifMatch = 1835046745825206430L,
             )
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("POST")
             assertThat(request.url.encodedPath).isEqualTo("/$DB/$RES")
             assertThat(request.url.queryParameter("nodeId")).isEqualTo("2")
@@ -713,7 +825,7 @@ class WireContractTest {
             ).forEach { (position, wireValue) ->
                 server.enqueue(json("[]"))
                 resource().update(nodeId = 2L, data = "1", insert = position, ifMatch = 1L)
-                assertThat(server.takeRequest().url.queryParameter("insert")).isEqualTo(wireValue)
+                assertThat(nextRequest().url.queryParameter("insert")).isEqualTo(wireValue)
             }
         }
 
@@ -734,7 +846,7 @@ class WireContractTest {
             server.enqueue(json(""))
             resource(type = DbType.XML).update(nodeId = 2L, data = "<a/>", insert = InsertPosition.REPLACE, ifMatch = 1L)
 
-            assertThat(server.takeRequest().url.queryParameter("insert")).isEqualTo("replace")
+            assertThat(nextRequest().url.queryParameter("insert")).isEqualTo("replace")
         }
 
         @Test
@@ -750,10 +862,10 @@ class WireContractTest {
             server.enqueue(json("[]"))
             resource().update(nodeId = 2L, data = "1", insert = InsertPosition.AS_FIRST_CHILD)
 
-            val head = server.takeRequest()
+            val head = nextRequest()
             assertThat(head.method).isEqualTo("HEAD")
             assertThat(head.url.queryParameter("nodeId")).isEqualTo("2")
-            assertThat(server.takeRequest().headers["If-Match"]).isEqualTo("42")
+            assertThat(nextRequest().headers["If-Match"]).isEqualTo("42")
         }
 
         @Test
@@ -763,8 +875,8 @@ class WireContractTest {
             server.enqueue(json("[]"))
             resource().update(nodeId = 2L, data = "1", insert = InsertPosition.AS_FIRST_CHILD)
 
-            server.takeRequest()
-            assertThat(server.takeRequest().headers["If-Match"]).isNull()
+            nextRequest()
+            assertThat(nextRequest().headers["If-Match"]).isNull()
         }
 
         @Test
@@ -780,7 +892,7 @@ class WireContractTest {
                 commitTimestamp = Instant.parse("2024-01-09T15:30:00Z"),
             )
 
-            val url = server.takeRequest().url
+            val url = nextRequest().url
             assertThat(url.queryParameter("commitMessage")).isEqualTo("patch")
             assertThat(url.queryParameter("commitTimestamp")).isEqualTo("2024-01-09T15:30:00Z")
         }
@@ -798,8 +910,8 @@ class WireContractTest {
             server.enqueue(MockResponse.Builder().code(204).build())
             resource().delete(nodeId = 3L)
 
-            server.takeRequest()
-            val request = server.takeRequest()
+            nextRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("DELETE")
             assertThat(request.url.encodedPath).isEqualTo("/$DB/$RES")
             assertThat(request.url.queryParameter("nodeId")).isEqualTo("3")
@@ -812,7 +924,7 @@ class WireContractTest {
             server.enqueue(MockResponse.Builder().code(204).build())
             resource().delete()
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("DELETE")
             assertThat(request.url.encodedPath).isEqualTo("/$DB/$RES")
             assertThat(request.url.queryParameter("nodeId")).isNull()
@@ -826,7 +938,7 @@ class WireContractTest {
             server.enqueue(MockResponse.Builder().code(200).build())
             assertThat(resource().exists()).isTrue()
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("HEAD")
             assertThat(request.url.encodedPath).isEqualTo("/$DB/$RES")
         }
@@ -844,7 +956,7 @@ class WireContractTest {
             server.enqueue(json("""{"rest":[]}"""))
             resource().query(".a", startResultSeqIndex = 0, endResultSeqIndex = 9)
 
-            val url = server.takeRequest().url
+            val url = nextRequest().url
             assertThat(url.encodedPath).isEqualTo("/$DB/$RES")
             assertThat(url.queryParameter("query")).isEqualTo(".a")
             assertThat(url.queryParameter("startResultSeqIndex")).isEqualTo("0")
@@ -863,7 +975,7 @@ class WireContractTest {
             server.enqueue(json(HISTORY_BODY))
             resource(type = DbType.XML).history()
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.url.encodedPath).isEqualTo("/$DB/$RES/history")
             assertThat(request.headers["Accept"]).isEqualTo("application/json")
         }
@@ -887,11 +999,11 @@ class WireContractTest {
         fun historyPagination() {
             server.enqueue(json(HISTORY_BODY))
             resource().history(revisions = 2)
-            assertThat(server.takeRequest().url.queryParameter("revisions")).isEqualTo("2")
+            assertThat(nextRequest().url.queryParameter("revisions")).isEqualTo("2")
 
             server.enqueue(json(HISTORY_BODY))
             resource().history(startRevision = 1, endRevision = 2)
-            val url = server.takeRequest().url
+            val url = nextRequest().url
             assertThat(url.queryParameter("startRevision")).isEqualTo("1")
             assertThat(url.queryParameter("endRevision")).isEqualTo("2")
         }
@@ -913,7 +1025,7 @@ class WireContractTest {
             server.enqueue(json(DIFF_BODY))
             resource().diff(firstRevision = 1, secondRevision = 2)
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.url.encodedPath).isEqualTo("/$DB/$RES/diff")
             assertThat(request.url.queryParameter("first-revision")).isEqualTo("1")
             assertThat(request.url.queryParameter("second-revision")).isEqualTo("2")
@@ -938,7 +1050,7 @@ class WireContractTest {
             server.enqueue(json(DIFF_BODY))
             resource().diff(firstRevision = 1, secondRevision = 2, startNodeKey = 4L, maxDepth = 2L, includeData = true)
 
-            val url = server.takeRequest().url
+            val url = nextRequest().url
             assertThat(url.queryParameter("startNodeKey")).isEqualTo("4")
             assertThat(url.queryParameter("maxDepth")).isEqualTo("2")
             assertThat(url.queryParameter("include-data")).isEqualTo("true")
@@ -966,7 +1078,7 @@ class WireContractTest {
         }
 
         @Test
-        @DisplayName("KC-DIF-03: delete, update and replace entries decode too")
+        @DisplayName("KC-DIF-03, KC-TYP-04: delete, update and replace entries decode too")
         fun diffOperationKinds() {
             server.enqueue(json(DIFF_BODY_ALL_KINDS))
             val operations = resource().diff(firstRevision = 1, secondRevision = 2).diffs
@@ -985,7 +1097,7 @@ class WireContractTest {
             server.enqueue(json(PATH_SUMMARY_BODY))
             val summary = resource().pathSummary(revision = 2)
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.url.encodedPath).isEqualTo("/$DB/$RES/pathSummary")
             assertThat(request.url.queryParameter("revision")).isEqualTo("2")
             assertThat(request.headers["Accept"]).isEqualTo("application/json")
@@ -1088,6 +1200,41 @@ class WireContractTest {
         }
 
         @Test
+        @DisplayName("KC-TYP-04: diff value types and insert positions map to their wire spellings")
+        fun diffValueTypes() {
+            assertThat(DataType.fromWire("jsonFragment")).isEqualTo(DataType.JSON_FRAGMENT)
+            assertThat(DataType.fromWire("null")).isEqualTo(DataType.NULL)
+            assertThat(DataType.NUMBER.toWire()).isEqualTo("number")
+            assertThrows(IllegalArgumentException::class.java) { DataType.fromWire("fragment") }
+
+            assertThat(InsertPosition.fromWire("asFirstChild")).isEqualTo(InsertPosition.AS_FIRST_CHILD)
+            assertThat(InsertPosition.fromWire("ASRIGHTSIBLING")).isEqualTo(InsertPosition.AS_RIGHT_SIBLING)
+            assertThat(InsertPosition.AS_LEFT_SIBLING.toWire()).isEqualTo("asLeftSibling")
+            assertThrows(IllegalArgumentException::class.java) { InsertPosition.fromWire("before") }
+        }
+
+        @Test
+        @DisplayName("KC-TYP-01: a node key beyond Int range survives the round trip")
+        fun nodeKeysAreLongs() {
+            val beyondInt = 5_000_000_000L
+            server.enqueue(
+                MockResponse
+                    .Builder()
+                    .code(200)
+                    .addHeader("ETag", "7")
+                    .build(),
+            )
+            server.enqueue(json("[]"))
+            resource().update(nodeId = beyondInt, data = "1", insert = InsertPosition.AS_FIRST_CHILD)
+
+            assertThat(nextRequest().url.queryParameter("nodeId")).isEqualTo("5000000000")
+            assertThat(nextRequest().url.queryParameter("nodeId")).isEqualTo("5000000000")
+
+            server.enqueue(json("""{"pathSummary":[{"nodeKey":5000000000,"path":"/[]","references":1,"level":1}]}"""))
+            assertThat(resource().pathSummary().single().nodeKey).isEqualTo(beyondInt)
+        }
+
+        @Test
         @DisplayName("KC-TYP-02: the fused object-member kinds decode, and an unknown kind does not fail")
         fun nodeKinds() {
             assertThat(NodeType.fromWire("OBJECT_NAMED_STRING")).isEqualTo(NodeType.OBJECT_NAMED_STRING)
@@ -1119,7 +1266,7 @@ class WireContractTest {
             server.enqueue(json(""))
             store().insertOne("""{"name":"it's"}""")
 
-            val query = server.takeRequest().queryText()
+            val query = nextRequest().queryText()
             assertThat(query).contains("""jn:parse('{"name":"it''s"}')""")
         }
 
@@ -1129,7 +1276,7 @@ class WireContractTest {
             server.enqueue(json(""))
             store(dbName = "it's", resourceName = "a'b").insertOne("""{"a":1}""")
 
-            val query = server.takeRequest().queryText()
+            val query = nextRequest().queryText()
             assertThat(query).contains("""jn:doc('it''s','a''b')""")
         }
 
@@ -1147,7 +1294,7 @@ class WireContractTest {
             server.enqueue(json(""))
             store().deleteFieldsByKey(3L, listOf("a", "b"))
 
-            val query = server.takeRequest().queryText()
+            val query = nextRequest().queryText()
             assertThat(query).contains("let \$fields :=")
             assertThat(query).doesNotContain("let \$update :=")
             assertThat(query).contains("for \$i in \$fields")
@@ -1159,7 +1306,7 @@ class WireContractTest {
             server.enqueue(json(""))
             store().deleteFields("""{"a":1}""", listOf("b"))
 
-            val query = server.takeRequest().queryText()
+            val query = nextRequest().queryText()
             assertThat(query).contains("let \$fields :=")
             assertThat(query).contains("for \$i in \$fields return delete json \$rec.\$i")
         }
@@ -1170,7 +1317,7 @@ class WireContractTest {
             server.enqueue(json(""))
             store(root = ".records").insertOne("""{"a":1}""")
 
-            val request = server.takeRequest()
+            val request = nextRequest()
             assertThat(request.method).isEqualTo("POST")
             assertThat(request.url.encodedPath).isEqualTo("/")
             assertThat(request.queryText()).contains("into jn:doc('$DB','$RES').records")
@@ -1186,7 +1333,7 @@ class WireContractTest {
             assertThat(revisions[0].revisionNumber).isEqualTo(1)
             assertThat(revisions[0].revisionTimestamp).isEqualTo(Instant.parse("2026-12-04T06:42:45.221363Z"))
             assertThat(revisions[1].revision!!.get("a").asInt()).isEqualTo(2)
-            val url = server.takeRequest().url
+            val url = nextRequest().url
             assertThat(url.encodedPath).isEqualTo("/$DB/$RES")
             assertThat(url.queryParameter("query")!!).contains("sdb:item-history")
         }
@@ -1197,7 +1344,7 @@ class WireContractTest {
             server.enqueue(json("""{"rest":[]}"""))
             store().historySubtreeRevision(2L)
 
-            val query = server.takeRequest().url.queryParameter("query")!!
+            val query = nextRequest().url.queryParameter("query")!!
             assertThat(query).doesNotContain("{revision_data}")
             assertThat(query).contains("\"revisionNumber\": sdb:revision(\$rev)")
             // A stray quote used to terminate the FLWOR expression mid-clause.
@@ -1224,6 +1371,21 @@ class WireContractTest {
         const val RES = "myresource"
 
         val MAPPER = ObjectMapper()
+
+        /**
+         * A call that waits forever is a test that hangs. The fixture enqueues
+         * exactly the responses the call under test should consume, so anything
+         * that asks for one more must fail fast rather than block — which also
+         * keeps mutation testing finite, since a surviving-by-timeout mutant
+         * tells us nothing.
+         */
+        val HTTP: OkHttpClient =
+            OkHttpClient
+                .Builder()
+                .callTimeout(2, TimeUnit.SECONDS)
+                .connectTimeout(2, TimeUnit.SECONDS)
+                .readTimeout(2, TimeUnit.SECONDS)
+                .build()
 
         const val TOKEN_KEYCLOAK =
             """{"access_token":"keycloak-access-token","token_type":"Bearer","expires_in":300,""" +

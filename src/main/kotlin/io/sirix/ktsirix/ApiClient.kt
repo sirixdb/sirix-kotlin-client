@@ -20,8 +20,8 @@ public interface ApiClient {
     /** `POST /token` with `{"refresh_token": …}` (KC-AUTH-04). */
     public fun refreshToken(refreshToken: String): TokenResponse
 
-    /** `POST /logout` with the principal `POST /token` returned (KC-AUTH-08). */
-    public fun logout(principal: Map<String, Any?>)
+    /** `POST /logout` with the body built by `TokenResponse.logoutPayload()` (KC-AUTH-08). */
+    public fun logout(payload: Map<String, Any?>)
 
     // ---------------------------------------------------- observability ---
 

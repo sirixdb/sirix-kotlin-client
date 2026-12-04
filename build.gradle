@@ -85,6 +85,11 @@ tasks.register('integrationTest', Test) {
     classpath = sourceSets.integrationTest.runtimeClasspath
     useJUnitPlatform()
     shouldRunAfter tasks.named('test')
+    // Which server the suite ran against is part of its result. Without these,
+    // Gradle calls the task up to date after a run against a different server
+    // and reports the previous server's outcome as this one's.
+    inputs.property('sirixItUrl', providers.environmentVariable('SIRIX_IT_URL')).optional(true)
+    inputs.property('sirixItUser', providers.environmentVariable('SIRIX_IT_USER')).optional(true)
     testLogging {
         events 'failed', 'skipped'
         exceptionFormat = 'full'
@@ -98,6 +103,11 @@ pitest {
     targetClasses = ['io.sirix.ktsirix.*']
     excludedClasses = ['io.sirix.ktsirix.SirixHttpClientException*']
     threads = 2
+    // A mutation in the request-building code can make a call wait for a
+    // response the fixture never enqueues; the suite's own 2s client timeout
+    // bounds that, and this leaves room for it rather than scoring the mutant
+    // as a timeout, which proves nothing either way.
+    timeoutConstInMillis = 10000
     timestampedReports = false
     outputFormats = ['HTML', 'XML']
     mutators = ['DEFAULTS']
