@@ -363,24 +363,11 @@ public class SyncClient(
                 expectedHead?.let { put("expectedHead", it) }
                 message?.let { put("message", it) }
             }
-        val requestBody = jsonBody(body)
         val request =
             Request
                 .Builder()
                 .url(resourceUrl(dbName, resourceName).newBuilder().addPathSegment("revert").build())
-                .post(
-                    object : RequestBody() {
-                        override fun contentType(): MediaType? = requestBody.contentType()
-
-                        override fun contentLength(): Long = requestBody.contentLength()
-
-                        override fun isOneShot(): Boolean = true
-
-                        override fun writeTo(sink: BufferedSink) {
-                            requestBody.writeTo(sink)
-                        }
-                    },
-                )
+                .post(jsonBody(body))
                 .header(ACCEPT, JSON_MEDIA_TYPE)
                 .authorize(accessToken)
                 .build()
@@ -493,15 +480,31 @@ public class SyncClient(
 
     private fun jsonBody(value: Any): RequestBody = mapper.writeValueAsString(value).toRequestBody(JSON_CONTENT_TYPE)
 
+    private fun RequestBody.oneShot(): RequestBody =
+        object : RequestBody() {
+            override fun contentType(): MediaType? = this@oneShot.contentType()
+
+            override fun contentLength(): Long = this@oneShot.contentLength()
+
+            override fun isOneShot(): Boolean = true
+
+            override fun writeTo(sink: BufferedSink) {
+                this@oneShot.writeTo(sink)
+            }
+        }
+
     private fun execute(
         request: Request,
         operation: String,
-    ): String? =
-        httpClient.newCall(request).execute().use { response ->
+    ): String? {
+        val outbound =
+            request.body?.let { request.newBuilder().method(request.method, it.oneShot()).build() } ?: request
+        return httpClient.newCall(outbound).execute().use { response ->
             val body = response.body.string()
             failIfUnsuccessful(response, operation, body)
             body.takeIf { it.isNotEmpty() }
         }
+    }
 
     private fun failIfUnsuccessful(
         response: Response,

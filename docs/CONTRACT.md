@@ -23,6 +23,7 @@ against either authentication mode; see `docs/REVIEW-VERIFICATION.md`.
 
 | ID | Requirement |
 |---|---|
+| **KC-TRN-01** | Every request body is one-shot. Once transmission begins, OkHttp must not replay it after a lost response, retry response or redirect. This covers JSON/XML updates, query POSTs (including every store mutation), token and logout bodies, creation bodies and multipart uploads. Query text is not classified for retry safety. After an ambiguous failure, inspect server state before explicitly retrying. |
 | **KC-AUTH-01** | `POST /token` sends a JSON body with exactly `username` and `password`. `grant_type` is not part of `TokenRequest` and is not sent. |
 | **KC-AUTH-02** | The token response is Keycloak's, so its fields are **snake_case**: `access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`, `scope`. The client retains `access_token`, `expires_in` and `refresh_token`; unrelated response fields are ignored. |
 | **KC-AUTH-03** | Only `access_token` is always present, so every other field is optional. Measured: `auth.mode=none` answers `access_token`, `token_type`, `sub`, `preferred_username` — no `expires_in`, no `refresh_token`; Keycloak answers `access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`, `scope`, `session_state`, `not-before-policy` — no `sub`, no `preferred_username`. Neither mode is a subset of the other, so a required field in either place makes the client unusable in the other. A token without `expires_in` is treated as non-expiring; one without `refresh_token` is renewed by re-authenticating. |
@@ -127,6 +128,7 @@ those scenarios ran or exhaust every edge case.
 
 | Requirement | Contract test | Integration test |
 | --- | --- | --- |
+| KC-TRN-01 | resourceUpdatesDoNotReplay, queryPostsDoNotReplay, storeMutationsDoNotReplay, siblingBodiesDoNotReplay | — |
 | KC-AUTH-01 | tokenRequestBody, hostNormalisation, emptyHostMessage | authenticatedSession |
 | KC-AUTH-02 | tokenResponseIsSnakeCase | authenticatedSession |
 | KC-AUTH-03 | tokenResponseWithoutKeycloakFields, tokenWithoutExpiryIsNotRenewed, expiredTokenWithoutRefreshTokenReauthenticates | authenticatedSession |

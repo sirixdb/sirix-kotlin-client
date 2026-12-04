@@ -90,3 +90,50 @@ Reproduction harness and logs are under `build/review-verification/check.py`,
 probe classpath/test selection, leaving its cache and up-to-date policy intact.
 No release, full repository suite, live SirixDB run or timed benchmark ran in
 this follow-up.
+
+## Follow-up review: shared mutation transport
+
+R17 exposed the same replay defect in update and query POST bodies. The
+existing one-shot wrapper now lives at the shared execution boundary rather
+than only in revert. This also covers authentication, logout, resource creation
+and multipart uploads without parsing query text or adding retry state.
+Bodyless GET/HEAD paths retain their existing transport behavior.
+
+The lost-response scenarios count simulated commits after the fixture receives
+the complete request, then close the connection before response headers. A
+replayable control body still uses the available alternate route. The regression
+expects one commit and an ambiguous transport failure for JSON/XML updates,
+direct and Sirix query calls, every store mutation (including both upsert modes),
+authentication, logout and creation bodies. Existing successful request tests
+check the same callers' wire bytes, headers and return values. Revert's
+previous replay tests and the original requirement mapping remain intact;
+KC-TRN-01 records the shared invariant. PIT remains unchanged.
+
+The focused check for this round selects these transport regressions and the
+ordinary caller tests in WireContractTest, without running the complete suite.
+Live-server evidence, publication and benchmarks remain outside this check.
+
+R17 result (2026-12-04): all 62 selected contract tests passed, with
+0 failures, 0 errors and 0 skips. The four transport regression
+methods exercise 28 caller/input combinations, each observing exactly one
+simulated commit after losing the response. The existing replayable control
+still observed two transmissions, while protected revert remained one-shot.
+The focused success-path tests also passed for every body representation.
+
+```bash
+./gradlew --no-daemon test \
+  --tests '*WireContractTest$MutationTransport' \
+  --tests '*WireContractTest$Auth' \
+  --tests '*WireContractTest$Server' \
+  --tests '*WireContractTest$DatabaseEndpoints' \
+  --tests '*WireContractTest$ResourceEndpoints.create*' \
+  --tests '*WireContractTest$ResourceEndpoints.update*' \
+  --tests '*WireContractTest$ResourceEndpoints.xmlAcceptsReplaceMode' \
+  --tests '*WireContractTest$StoreOperations' \
+  --tests '*WireContractTest$Store' \
+  --tests '*WireContractTest$Versioning.revert*'
+```
+
+JUnit evidence is under `build/test-results/test` and the HTML report under
+`build/reports/tests/test`. No full test/lint suite, live SirixDB run, release
+publication or timed benchmark ran in this round.

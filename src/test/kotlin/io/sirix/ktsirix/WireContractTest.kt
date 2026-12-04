@@ -12,6 +12,7 @@ import assertk.assertions.isNull
 import assertk.assertions.isTrue
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
+import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
@@ -30,6 +31,7 @@ import java.io.IOException
 import java.net.InetAddress
 import java.time.Instant
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The contract suite: every test names the requirement from `docs/CONTRACT.md`
@@ -86,6 +88,13 @@ class WireContractTest {
         resourceName: String = RES,
         root: String = "",
     ): JsonStore = sirix().database(dbName, DbType.JSON).getJsonStore(resourceName, root)
+
+    private fun retryingHttp(): OkHttpClient =
+        HTTP
+            .newBuilder()
+            .dns { List(2) { InetAddress.getLoopbackAddress() } }
+            .fastFallback(false)
+            .build()
 
     // ---------------------------------------------------------------- auth ---
 
@@ -1083,6 +1092,135 @@ class WireContractTest {
         }
     }
 
+    @Nested
+    @DisplayName("mutation transport")
+    inner class MutationTransport {
+        private fun assertSingleCommitAfterLostResponse(
+            method: String,
+            path: String,
+            action: (Sirix, ApiClient) -> Unit,
+        ) {
+            MockWebServer().use { remote ->
+                val commits = AtomicInteger()
+                remote.dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse {
+                            if (request.method == "HEAD") return MockResponse.Builder().code(200).build()
+                            return if (commits.incrementAndGet() == 1) {
+                                MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build()
+                            } else {
+                                json("""{"rest":[],"revision":4,"previousHead":3,"access_token":"replayed"}""")
+                            }
+                        }
+                    }
+                remote.start()
+                val host = remote.url("/").newBuilder().host("mutation.test").build().toString()
+                val api: ApiClient = SyncClient(host, retryingHttp())
+                val sirix = Sirix(api, AuthenticationManager.anonymous())
+                assertThrows(IOException::class.java) { action(sirix, api) }
+                assertThat(commits.get()).isEqualTo(1)
+                var sent = remote.takeRequest(2, TimeUnit.SECONDS) ?: error("No request reached the server")
+                if (sent.method == "HEAD") {
+                    assertThat(sent.headers["If-Match"]).isNull()
+                    sent = remote.takeRequest(2, TimeUnit.SECONDS) ?: error("No mutation reached the server")
+                }
+                assertThat(sent.method).isEqualTo(method)
+                assertThat(sent.url.encodedPath).isEqualTo(path)
+                assertThat(sent.bodyAsString().isNotEmpty()).isEqualTo(method != "PUT" || path != "/$DB")
+            }
+        }
+
+        @Test
+        @DisplayName("KC-TRN-01: JSON and XML updates commit only once after a lost response")
+        fun resourceUpdatesDoNotReplay() {
+            for (type in listOf(DbType.JSON, DbType.XML)) {
+                for (ifMatch in listOf(null, 42L)) {
+                    assertSingleCommitAfterLostResponse("POST", "/$DB/$RES") { sirix, _ ->
+                        sirix.database(DB, type).getResource(RES).update(
+                            nodeId = 2L,
+                            data = if (type == DbType.JSON) "1" else "<record/>",
+                            insert = InsertPosition.AS_FIRST_CHILD,
+                            ifMatch = ifMatch,
+                        )
+                    }
+                }
+                assertSingleCommitAfterLostResponse("POST", "/$DB/$RES") { _, api ->
+                    api.updateResource(
+                        DB,
+                        type,
+                        RES,
+                        null,
+                        if (type == DbType.JSON) "1" else "<record/>",
+                        InsertPosition.AS_FIRST_CHILD,
+                        null,
+                        UpdateOptions(),
+                        null,
+                    )
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("KC-TRN-01: direct and Sirix query POSTs commit only once after a lost response")
+        fun queryPostsDoNotReplay() {
+            val query = "append json {\"a\":1} into jn:doc('$DB','$RES')"
+            val actions: List<(Sirix, ApiClient) -> Unit> =
+                listOf(
+                    { _, api -> api.executeQuery(QueryRequest(query), null) },
+                    { sirix, _ -> sirix.query(query) },
+                    { sirix, _ -> sirix.queryResult(query) },
+                    { sirix, _ -> sirix.queryWithPlan(query) },
+                )
+            actions.forEach { assertSingleCommitAfterLostResponse("POST", "/", it) }
+        }
+
+        @Test
+        @DisplayName("KC-TRN-01: every store mutation commits only once after a lost response")
+        fun storeMutationsDoNotReplay() {
+            val mutations: List<(JsonStore) -> Unit> =
+                listOf(
+                    { it.insertOne("""{"a":1}""") },
+                    { it.insertMany(listOf("""{"a":1}""", """{"a":2}""")) },
+                    { it.updateByKey(2L, """{"a":2}""", upsert = true) },
+                    { it.updateByKey(2L, """{"a":2}""", upsert = false) },
+                    { it.updateMany("""{"a":1}""", """{"a":2}""", upsert = true) },
+                    { it.updateMany("""{"a":1}""", """{"a":2}""", upsert = false) },
+                    { it.deleteFieldsByKey(2L, listOf("a")) },
+                    { it.deleteFields("""{"a":1}""", listOf("a")) },
+                    { it.deleteRecords("""{"a":1}""") },
+                )
+            mutations.forEach { mutation ->
+                assertSingleCommitAfterLostResponse("POST", "/") { sirix, _ ->
+                    mutation(sirix.database(DB, DbType.JSON).getJsonStore(RES))
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("KC-TRN-01: authentication and creation bodies are not replayed after a lost response")
+        fun siblingBodiesDoNotReplay() {
+            val authActions: List<(Sirix, ApiClient) -> Unit> =
+                listOf(
+                    { _, api -> api.authenticate(USER, PASSWORD) },
+                    { _, api -> api.refreshToken("refresh") },
+                )
+            authActions.forEach { assertSingleCommitAfterLostResponse("POST", "/token", it) }
+            assertSingleCommitAfterLostResponse("POST", "/logout") { _, api ->
+                api.logout(mapOf("principal" to mapOf("access-token" to "access", "refresh-token" to "refresh")))
+            }
+            for (type in listOf(DbType.JSON, DbType.XML)) {
+                val data = if (type == DbType.JSON) "[]" else "<records/>"
+                assertSingleCommitAfterLostResponse("PUT", "/$DB") { sirix, _ -> sirix.database(DB, type).create() }
+                assertSingleCommitAfterLostResponse("PUT", "/$DB/$RES") { sirix, _ ->
+                    sirix.database(DB, type).getResource(RES).create(data)
+                }
+                assertSingleCommitAfterLostResponse("POST", "/$DB") { sirix, _ ->
+                    sirix.database(DB, type).createResources(mapOf(RES to data))
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------- versioning ---
 
     @Nested
@@ -1129,12 +1267,7 @@ class WireContractTest {
         @Test
         @DisplayName("KC-REV-01: an ambiguous lost response never replays a restoration")
         fun revertDoesNotReplayAfterLostResponse() {
-            val http =
-                HTTP
-                    .newBuilder()
-                    .dns { List(2) { InetAddress.getLoopbackAddress() } }
-                    .fastFallback(false)
-                    .build()
+            val http = retryingHttp()
             MockWebServer().use { remote ->
                 remote.start()
                 remote.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build())
