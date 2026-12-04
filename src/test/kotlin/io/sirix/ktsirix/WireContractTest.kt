@@ -776,10 +776,10 @@ class WireContractTest {
         fun recordPageContainers() {
             val body =
                 """{"value":[
-                    {"metadata":{"nodeKey":2,"type":"OBJECT"},"value":[]},
+                    {"metadata":{"nodeKey":2,"type":"OBJECT"},"value":{}},
                     {"metadata":{"nodeKey":3,"type":"ARRAY"},"value":[]},
                     {"metadata":{"nodeKey":4,"type":"OBJECT"},"value":[
-                        {"key":"nested","metadata":{"nodeKey":5,"type":"OBJECT_NAMED_OBJECT"},"value":[]},
+                        {"key":"nested","metadata":{"nodeKey":5,"type":"OBJECT_NAMED_OBJECT"},"value":[{}]},
                         {"key":"array","metadata":{"nodeKey":6,"type":"OBJECT_NAMED_ARRAY"},"value":[]}]}]}"""
             for (cursor in listOf(null, 1L)) {
                 server.enqueue(json(body))
@@ -802,7 +802,7 @@ class WireContractTest {
                         {"key":"tags","metadata":{"nodeKey":4,"type":"OBJECT_NAMED_ARRAY"},"value":[
                             {"metadata":{"nodeKey":5,"type":"STRING_VALUE"},"value":"x"},
                             {"metadata":{"nodeKey":6,"type":"STRING_VALUE"},"value":"y"}]},
-                        {"key":"empty","metadata":{"nodeKey":7,"type":"OBJECT_NAMED_OBJECT"},"value":[]}]}]}"""
+                        {"key":"empty","metadata":{"nodeKey":7,"type":"OBJECT_NAMED_OBJECT"},"value":[{}]}]}]}"""
             server.enqueue(json(body))
 
             val document = resource().readMetadata().toDocument()
@@ -864,6 +864,14 @@ class WireContractTest {
             val document = resource().readMetadata(metadataType = MetadataType.KEY).toDocument()
 
             assertThat(MAPPER.writeValueAsString(document)).isEqualTo("""{"a":[]}""")
+            nextRequest()
+
+            // The live serializer uses a bare object marker for an empty
+            // fused object member, including when its type is not requested.
+            server.enqueue(json("""{"metadata":{"nodeKey":1},"value":[{"key":"a","metadata":{"nodeKey":2},"value":[{}]}]}"""))
+            val explicitObject = resource().readMetadata(metadataType = MetadataType.KEY)
+            assertThat(explicitObject.children().single().children()).isEmpty()
+            assertThat(MAPPER.writeValueAsString(explicitObject.toDocument())).isEqualTo("""{"a":{}}""")
             nextRequest()
         }
 

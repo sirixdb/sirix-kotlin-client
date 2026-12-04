@@ -140,17 +140,8 @@ public class Resource(
      *
      * The cursor the server wants is the node key of the last record on the
      * page, and a plain record carries no node key — so paging means asking for
-     * the keys as well, which is what this does. [RecordPage.nextStartNodeKey]
-     * is `null` on the last page, which is the loop's termination condition:
-     *
-     * ```kotlin
-     * var cursor: Long? = null
-     * do {
-     *     val page = resource.readRecordPage(nextTopLevelNodes = 100, startNodeKey = cursor)
-     *     page.records.forEach { handle(it.value) }
-     *     cursor = page.nextStartNodeKey
-     * } while (cursor != null)
-     * ```
+     * the keys as well, which is what this does. Use [RecordPage.values] for
+     * plain documents; see the paging example in README.md.
      */
     public fun readRecordPage(
         nextTopLevelNodes: Int,
@@ -186,7 +177,7 @@ public class Resource(
         return mapper.readValue(body, MetadataNode::class.java)
     }
 
-    /** A multi-revision read, decoded from the `{"sirix":[…]}` envelope (KC-RES-10). */
+    /** An inclusive revision range normalized to entries, including a single revision (KC-RES-10). */
     public fun readRevisions(
         from: Revision,
         to: Revision,
@@ -212,7 +203,11 @@ public class Resource(
         val body =
             query("sdb:revision(${'$'}${'$'})", revision = revision)
                 ?: throw SirixResponseDecodingException("The SirixDB revision query returned an empty body", null, null)
-        return mapper.readValue(body, QueryResult::class.java).rest.single().intValue()
+        return mapper
+            .readValue(body, QueryResult::class.java)
+            .rest
+            .single()
+            .intValue()
     }
 
     /**

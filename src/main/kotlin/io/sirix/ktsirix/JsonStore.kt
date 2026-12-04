@@ -8,12 +8,10 @@ import java.time.Instant
  * A JSON resource used as a record store, with JSONiq helpers for inserting,
  * querying, updating and deleting records.
  *
- * Every helper builds a JSONiq expression and sends it to `POST /`. Values that
- * end up inside a JSONiq **string literal** — database and resource names and
- * JSON payloads — go through [jsoniqLiteral], which escapes them the way
- * XQuery does, by doubling `'` (KC-STO-01). Without that, a payload as ordinary
- * as `{"name":"it's"}` ends the literal early and the rest of it is parsed as
- * expression text.
+ * Mutations send JSONiq to `POST /`; reads use the resource endpoints
+ * (KC-STO-03 in `docs/CONTRACT.md`). Values interpolated into JSONiq **string
+ * literals** go through [jsoniqLiteral] (KC-STO-01), so payload text cannot
+ * become expression text.
  *
  * [root] is the exception: it is a JSONiq **path expression** appended to the
  * document, not a literal, so it is the caller's own JSONiq. Pass only paths
@@ -227,7 +225,7 @@ public class JsonStore(
              let ${'$'}m := for ${'$'}i at ${'$'}pos in ${'$'}doc where local:q(${'$'}i, jn:parse(${jsoniqLiteral(
                 queryMatch,
             )})) return ${'$'}pos - 1
-             for ${'$'}i in ${'$'}m order by ${'$'}i descending return delete json ${'$'}doc[[${'$'}i]]
+             for ${'$'}i in ${'$'}m order by ${'$'}i descending return delete json ${'$'}doc[${'$'}i]
             """.trimIndent(),
         )
 

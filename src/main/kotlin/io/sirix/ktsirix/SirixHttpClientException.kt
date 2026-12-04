@@ -5,11 +5,9 @@ import java.io.IOException
 /**
  * A failed SirixDB call.
  *
- * SirixDB answers every failure with `{"statusCode": <int>, "message":
- * "<reason>"}` (KC-ERR-01), so the status, the server's own message and the raw
- * body are carried as fields instead of being folded into one string a caller
- * would have to parse back out. Some 404s arrive with an empty body
- * (KC-ERR-03), so [serverMessage] is optional.
+ * HTTP status, server message and raw response body are carried separately;
+ * [serverMessage] is optional when no error envelope arrives. See KC-ERR-01
+ * through KC-ERR-03 in `docs/CONTRACT.md` for the wire contract and exceptions.
  */
 public open class SirixHttpClientException internal constructor(
     message: String,

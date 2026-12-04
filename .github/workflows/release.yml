@@ -1,17 +1,6 @@
 name: release
 
-# Publishes to Maven Central when a `v*` tag is pushed.
-#
-# Nothing is published until the four secrets below exist in the repository, and
-# a dry run (`workflow_dispatch`) builds and signs the
-# artifacts without uploading them, so the pipeline can be proven before the
-# first real release.
-#
-#   CENTRAL_USERNAME / CENTRAL_PASSWORD  Central Portal user token
-#   SIGNING_KEY                          ASCII-armoured PGP private key
-#   SIGNING_PASSWORD                     its passphrase
-#
-# See RELEASING.md for the checklist a release goes through.
+# See RELEASING.md for publication, dry-run and secret configuration guidance.
 
 on:
   push:

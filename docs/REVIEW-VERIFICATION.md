@@ -94,10 +94,9 @@ this follow-up.
 ## Follow-up review: shared mutation transport
 
 R17 exposed the same replay defect in update and query POST bodies. The
-existing one-shot wrapper now lives at the shared execution boundary rather
-than only in revert. This also covers authentication, logout, resource creation
-and multipart uploads without parsing query text or adding retry state.
-Bodyless GET/HEAD paths retain their existing transport behavior.
+existing one-shot wrapper moved from revert to the shared execution boundary.
+The current replay invariant, including the later resource
+query GET protection, is KC-TRN-01 in [the contract](CONTRACT.md#1-transport-and-authentication).
 
 The lost-response scenarios count simulated commits after the fixture receives
 the complete request, then close the connection before response headers. A

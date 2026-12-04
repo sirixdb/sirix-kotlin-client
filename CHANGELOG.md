@@ -53,8 +53,9 @@ from.
 * `diff` sends integer `first-revision` and `second-revision`; it used to send
   `end-revision` and a timestamp parameter the endpoint does not have, so every
   diff was a 400.
-* `withMetaData` sends `true`, `nodeKey` or `nodeKeyAndChildCount`, which the
-  server matches case-sensitively.
+* Metadata reads use the canonical spellings documented by KC-RES-06 in
+  `docs/CONTRACT.md`; the former full-metadata spelling remains accepted by
+  the server.
 * Optimistic concurrency uses `If-Match`, not a request `ETag` header.
 * `history`, `diff` and `pathSummary` always ask for JSON, because they are
   registered as JSON-only and an XML `Accept` answered 404.

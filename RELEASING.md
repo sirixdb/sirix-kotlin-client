@@ -32,8 +32,7 @@ repository.
    a reason to raise the minor or major version, not to patch quietly.
 2. Move the `Unreleased` section of `CHANGELOG.md` under the new version with
    today's date, and write the entries in terms of what a caller has to change.
-3. Check that `docs/CONTRACT.md`'s pinned server digest and
-   `.github/workflows/build.yml`'s `SIRIX_IMAGE` still name the server the
+3. Check that `.github/workflows/build.yml`'s `SIRIX_IMAGE` still names the server the
    release was verified against, and that the `drift-watch` job on the last
    build was green. A red drift watch means the server has moved: re-measure
    first, because releasing against a stale contract is how this client spent

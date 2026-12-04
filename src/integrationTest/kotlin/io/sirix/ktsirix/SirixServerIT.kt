@@ -562,6 +562,20 @@ class SirixServerIT {
     }
 
     @Test
+    @DisplayName("KC-STO-03: deleting matching records preserves unmatched records and their order")
+    fun deleteMatchingRecords() {
+        val store = database.getJsonStore("matching_deletes")
+        store.create("""[{"a":1},{"a":2},{"a":1},{"a":1},{"a":3}]""")
+        store.deleteRecords("""{"a":1}""")
+        val resource = database.getResource("matching_deletes")
+        assertThat(resource.readTree()).isEqualTo(DefaultObjectMapper.instance.readTree("""[{"a":2},{"a":3}]"""))
+        store.deleteRecords("""{"a":99}""")
+        assertThat(resource.readTree()).isEqualTo(DefaultObjectMapper.instance.readTree("""[{"a":2},{"a":3}]"""))
+        store.deleteRecords("{}")
+        assertThat(resource.readTree()).isEqualTo(DefaultObjectMapper.instance.readTree("[]"))
+    }
+
+    @Test
     @DisplayName("KC-STO-04: findMany searches the selected revision and nested root")
     fun findManyAtRevision() {
         val store = database.getJsonStore("historical_matches", root = ".records")

@@ -33,9 +33,8 @@ public enum class DbType(
 /**
  * Node-metadata mode for a read (`withMetaData`, KC-RES-06).
  *
- * The handler compares these **values** case-sensitively — `True` does not
- * select [KEY] or [KEY_AND_CHILD_COUNT] — so they are spelled exactly as the
- * server spells them.
+ * These use the canonical wire spellings; see KC-RES-06 in `docs/CONTRACT.md`
+ * for the server's value matching and full-metadata fallback.
  */
 public enum class MetadataType(
     public val wireValue: String,

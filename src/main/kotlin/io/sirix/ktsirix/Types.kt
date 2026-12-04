@@ -187,7 +187,8 @@ public data class NodeMetadata(
 /**
  * One page of top-level records, with the cursor for the next page (KC-RES-11).
  *
- * [nextStartNodeKey] is `null` when this is the last page.
+ * [nextStartNodeKey] is `null` for a short page. A full final page requires one
+ * more request, which returns an empty page and ends pagination.
  */
 public data class RecordPage(
     val records: List<MetadataNode>,
@@ -200,9 +201,8 @@ public data class RecordPage(
 /**
  * A node of a `withMetaData` read.
  *
- * For a fused object member whose value is an object or array, [value] is a
- * **bare array** of the child members — there is no inner wrapper node for the
- * container (KC-TYP-05).
+ * [value] retains the server's representation; see KC-TYP-05 in
+ * `docs/CONTRACT.md` for fused members and empty-container markers.
  */
 public data class MetadataNode(
     val metadata: NodeMetadata,
@@ -213,35 +213,38 @@ public data class MetadataNode(
     /**
      * This node's child nodes, or an empty list for a scalar.
      *
-     * [value] is the raw tree because it is either a scalar or a bare array of
-     * child nodes; this is the typed view of the array case, so a caller does
-     * not need a mapper of their own to walk the tree.
+     * This is the typed view of the child array. Empty-container markers
+     * (KC-TYP-05 in `docs/CONTRACT.md`) are not child nodes.
      */
     public fun children(): List<MetadataNode> =
-        if (!value.isArray) {
+        if (!value.isArray || hasEmptyObjectMarker()) {
             emptyList()
         } else {
             value.map { DefaultObjectMapper.instance.treeToValue(it, MetadataNode::class.java) }
         }
 
+    // A fused empty object member is serialized as value:[{}], rather than
+    // an array of metadata-wrapped children. The bare object has no node key.
+    private fun hasEmptyObjectMarker(): Boolean =
+        key != null && value.isArray && value.size() == 1 && value[0].isObject && value[0].isEmpty
+
     /**
      * This node as the document it describes, without the metadata.
      *
-     * A `withMetaData` read is the only way to learn node keys, and node keys
-     * are what pagination and `If-Match` are expressed in — so a caller who
-     * needs either gets the whole tree wrapped and would otherwise have to
-     * unwrap it by hand. A member with a [key] makes an object field; one
-     * without makes an array element, which is how the server distinguishes
-     * the two containers.
+     * Metadata reads expose node keys for pagination; this restores the plain
+     * document for callers consuming those pages. A member with a [key] makes
+     * an object field; one without makes an array element, which is how the
+     * server distinguishes the two containers.
      *
-     * One case cannot be recovered: an empty object and an empty array both
-     * arrive as `[]`, and only [MetadataType.ALL] carries the [NodeMetadata.type]
-     * that tells them apart. Without it, an empty container stays `[]`.
+     * An empty container represented as `[]` needs [NodeMetadata.type] from
+     * [MetadataType.ALL] to distinguish an object from an array. Without it,
+     * that representation stays `[]`. A fused member's explicit `[{}]` empty
+     * object marker preserves its kind even without the type.
      */
     public fun toDocument(): JsonNode {
         val children = children()
         if (children.isEmpty()) {
-            return if (metadata.type == NodeType.OBJECT || metadata.type == NodeType.OBJECT_NAMED_OBJECT) {
+            return if (metadata.type == NodeType.OBJECT || metadata.type == NodeType.OBJECT_NAMED_OBJECT || hasEmptyObjectMarker()) {
                 DefaultObjectMapper.instance.createObjectNode()
             } else {
                 value
@@ -290,7 +293,7 @@ public object NodeHash {
 // ------------------------------------------------------------------ queries ---
 
 /**
- * A query, as `POST /` and `POST /{database}/{resource}` accept it (KC-SRV-03).
+ * A query body for `POST /` (KC-SRV-03).
  *
  * Absent fields are omitted from the body rather than sent as `null`.
  */

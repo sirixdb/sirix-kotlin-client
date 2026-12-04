@@ -15,7 +15,7 @@ The original contract was measured against `sirixdb/sirix:latest` in
 specified by the [current upstream OpenAPI contract](https://github.com/sirixdb/sirix/blob/4bd039a7efa4e8ae5b22c83843afae1cced4a6ed/bundles/sirix-rest-api/src/main/resources/openapi.yaml),
 not by the older pinned image. Its live-server verification remains pending.
 The regression scenarios added during review have not yet been re-measured
-against either authentication mode; see `docs/REVIEW-VERIFICATION.md`.
+against either authentication mode; see [review verification evidence](REVIEW-VERIFICATION.md).
 
 ---
 
@@ -62,10 +62,10 @@ the path for reads, writes, deletes and `HEAD` alike.
 |---|---|
 | **KC-RES-01** | `PUT /{database}/{resource}` stores the body as revision 1. Optional parameters: `hashType` (`NONE`\|`ROLLING`\|`POSTORDER`), `useDeweyIDs`, `commitMessage`, `commitTimestamp`. The server default is `NONE`; the client sends `hashType` only when asked to. |
 | **KC-RES-02** | `HEAD /{database}/{resource}` returns the target node's hash in `ETag`. `Accept` selects the JSON or XML pipeline and is required. |
-| **KC-RES-03** | The `ETag` is a **decimal** `Long` and may be negative. On a resource stored with `hashType=NONE` the header is **absent**, which the client reports as "no hash", distinct from "not found" (404). |
+| **KC-RES-03** | The `ETag` is a **decimal** `Long` and may be negative. On a resource stored with `hashType=NONE` the header is empty or absent; either is reported as "no hash", distinct from "not found" (404). |
 | **KC-RES-04** | Read parameters, JSON unless noted: `nodeId` (int64), `maxLevel` (int64), `maxChildren` (int64), `numberOfNodes` (int64), `prettyPrint`, `withMetaData`, `nextTopLevelNodes` (int32), `startNodeKey` (int64), and the revision selectors `revision`, `revision-timestamp`, `start-revision`+`end-revision`, `start-revision-timestamp`+`end-revision-timestamp`. |
 | **KC-RES-05** | The pagination cursor parameter is **`startNodeKey`**. `lastTopLevelNodeKey` is never sent: the server rejects it with `400 "Query parameter 'lastTopLevelNodeKey' is no longer supported; use 'startNodeKey' instead."` |
-| **KC-RES-06** | `withMetaData` takes exactly `true`, `nodeKey` or `nodeKeyAndChildCount`. The handler matches those **values** case-sensitively, so `True` does not select the `nodeKey` or `nodeKeyAndChildCount` mode. |
+| **KC-RES-06** | The client sends the canonical `withMetaData` values `true`, `nodeKey` or `nodeKeyAndChildCount`. The handler matches the two partial-mode values case-sensitively and otherwise falls back to full metadata, so the former `True` value was harmless. Parameter names are case-insensitive, so the former `withMetadata` spelling was harmless too. |
 | **KC-RES-07** | `POST /{database}/{resource}` updates. `insert` is **required** for JSON (`400 "Insertion mode must be given."` otherwise) and is one of `asFirstChild`, `asLeftSibling`, `asRightSibling`. JSON has **no** `replace` mode (`400 "No enum constant …JsonInsertionMode.REPLACE"`); XML adds `replace` and defaults to it. |
 | **KC-RES-08** | Optimistic concurrency uses the **`If-Match`** request header (a request `ETag` header is the legacy form). It is required when the resource stores hashes and the target is not the document root. |
 | **KC-RES-09** | `DELETE /{database}/{resource}` removes the resource, or the `nodeId` subtree, under the same `If-Match` precondition. |
@@ -88,16 +88,21 @@ XML database.
 | **KC-DIF-01** | `GET /{database}/{resource}/diff` requires `first-revision` and `second-revision`, both **integers**, with `1 ≤ first < second`. `end-revision`, `first-revision-timestamp` and `end-revision-timestamp` are not diff parameters; sending them yields `400 "First and second revision must be specified."` |
 | **KC-DIF-02** | Optional diff parameters: `startNodeKey` (int64), `maxDepth` (int64), `include-data` (boolean). |
 | **KC-DIF-03** | The diff envelope is `{"database","resource","old-revision","new-revision","diffs":[…]}`; each entry holds exactly one of `insert`, `delete`, `update`, `replace`. An `update` can carry `name` alone, `type` and `value` alone, or both name and value changes; `type` is optional for a rename. |
-| **KC-REV-01** | `POST /{database}/{resource}/revert` appends a whole-resource restoration for JSON or XML. Its JSON body requires positive `targetRevision`, with optional positive `expectedHead` and `message`. It returns 201 with `revision` and `previousHead`; stale heads return 409 and pruned targets 410. The revert body is one-shot: once transmission begins, OkHttp must not replay it after a lost response, retry response or redirect. Inspect history before an explicit retry. |
+| **KC-REV-01** | `POST /{database}/{resource}/revert` appends a whole-resource restoration for JSON or XML. Its JSON body requires positive `targetRevision`, with optional positive `expectedHead` and `message`. It returns 201 with `revision` and `previousHead`; stale heads return 409 and pruned targets 410. Replay prevention follows KC-TRN-01. |
 | **KC-PS-01** | `GET /{database}/{resource}/pathSummary` takes an optional `revision` and returns `{"pathSummary":[{"nodeKey","path","references","level"}]}`. |
 
 ## 6. Errors
 
 | ID | Requirement |
 |---|---|
-| **KC-ERR-01** | Failures are `{"statusCode":<int>,"message":"<reason>"}` with `Content-Type: application/json`. The client raises an exception carrying the HTTP status, the server message and the raw body, instead of folding them into one opaque string. |
+| **KC-ERR-01** | HTTP error responses normally contain `{"statusCode":<int>,"message":"<reason>"}` with `Content-Type: application/json`; some have empty or non-JSON bodies. For operations that raise HTTP errors, the exception carries the status, optional server message and raw body. Existence checks return `false` for unsuccessful HTTP responses. Transport failures propagate as `IOException` without an HTTP status. |
 | **KC-ERR-02** | 400/401/403/404 map to distinguishable exception types so callers can branch without string matching. |
 | **KC-ERR-03** | A 404 body is sometimes empty rather than the error envelope (`GET /{unknown-database}`), so decoding the envelope must be optional. |
+
+Server versions may return the whole document for an invalid `nodeId`, or 500
+for a missing node or precondition. The client preserves the received status
+and body rather than synthesizing a 404 from a successful read. A successful
+response therefore does not by itself prove that the requested node exists.
 
 ## 7. Types
 
@@ -105,8 +110,8 @@ XML database.
 |---|---|
 | **KC-TYP-01** | Node keys are `int64` on the wire and `Long` in the client. |
 | **KC-TYP-02** | A current server emits the node kinds `OBJECT`, `ARRAY`, the **fused** object members `OBJECT_NAMED_{OBJECT,ARRAY,STRING,NUMBER,BOOLEAN,NULL}`, and the values `STRING_VALUE`, `NUMBER_VALUE`, `BOOLEAN_VALUE`, `NULL_VALUE`. `openapi.yaml` also lists the legacy `OBJECT_KEY` and `OBJECT_*_VALUE` kinds, so the client models both sets, and rejects unknown kinds and case variants. |
-| **KC-TYP-03** | `metadata.hash` is a **16-character hex** string while the `ETag` header is the **same number in decimal**; they are not interchangeable as `If-Match` values. The hex form is unsigned, so it does not always fit a signed `Long` parse (`fb116d9324ebd299`), and the decimal `ETag` can be negative. The client exposes the conversion rather than letting callers guess. |
-| **KC-TYP-05** | In `withMetaData` output a fused member whose value is an object or array carries a **bare array** of child nodes as its `value` — there is no inner wrapper node for the container. |
+| **KC-TYP-03** | `metadata.hash` is a **16-character hex** string while the `ETag` header is the **same number in decimal**; they are not interchangeable as `If-Match` values. The hex form is unsigned, so it does not always fit a signed `Long` parse (`fb116d9324ebd299`), and the decimal `ETag` can be negative. The client exposes the conversion rather than letting callers guess. Zero-hash metadata omits `hash` and `descendantCount`; these fields remain optional even in full-metadata mode. |
+| **KC-TYP-05** | In `withMetaData` output a fused member whose value is an object or array carries a **bare array** of child nodes as its `value` — there is no inner wrapper node for the container. An empty fused object member uses `value:[{}]`; the bare object is a marker, not a child metadata node. `children()` excludes it and `toDocument()` preserves the empty object even without type metadata. |
 | **KC-TYP-04** | `diff` operation types are `jsonFragment`, `boolean`, `string`, `null`, `number`; `insertPosition` is `asFirstChild` or `asRightSibling`. |
 
 ## 8. JSONiq store helpers
@@ -117,7 +122,7 @@ XML database.
 |---|---|
 | **KC-STO-01** | Database names, resource names and JSON payloads interpolated into a JSONiq string literal are escaped by replacing `&` with `&amp;` before doubling `'`, preserving entity-like text and preventing a single quote from terminating the literal. |
 | **KC-STO-02** | `deleteFieldsByKey` and `deleteFields` iterate the field list they declare; neither references an undeclared variable. |
-| **KC-STO-03** | Each store operation uses the endpoint its effect requires: existence is `HEAD /{db}/{res}`, creation `PUT /{db}/{res}`, the store's history `GET /{db}/{res}/history`, a key lookup a `nodeId` read, a match query a `query` read, and every insert, update or delete an updating query on `POST /`. A read that answers no body, or a body without the `rest` envelope, is an empty result and not a failure — an updating query answers exactly that. |
+| **KC-STO-03** | Each store operation uses the endpoint its effect requires: existence is `HEAD /{db}/{res}`, creation `PUT /{db}/{res}`, the store's history `GET /{db}/{res}/history`, a key lookup a `nodeId` read, a match query a `query` read, and every insert, update or delete an updating query on `POST /`. Mutation helpers return the raw response, including an empty body or `{"rest":[]}`. Record lookups return an empty list for no body or an empty `rest` array. |
 | **KC-STO-04** | `findMany` searches the selected revision, including timestamp selectors, using the resource context plus the configured root path. Stored matches arrive inside revision-result wrappers; `findMany` removes exactly one wrapper to return each record. Generic query APIs preserve their original results. |
 | **KC-STO-05** | Both subtree-history helpers include the first state and subsequent value changes, excluding unchanged states even when `hashType=NONE` yields zero hashes. |
 
@@ -196,7 +201,7 @@ those scenarios ran or exhaust every edge case.
 | KC-TYP-05 | metadataUnwraps, metadataUnwrapsEachContainerKind, metadataUnwrapsWithoutTypes, metadataTree, scalarHasNoChildren | — |
 | KC-STO-01 | fieldListIsEscaped, quotesAreEscaped, namesAreEscaped, literalEscaping, ampersandsAreEscaped, insertGoesThroughQueryEndpoint, subtreeRevisionQueryIsComplete | quoteRoundTrip, quotedNames, ampersandRoundTrip |
 | KC-STO-02 | deleteFieldsUsesDeclaredVariable, deleteFieldsByQueryUsesDeclaredVariable | deleteFields |
-| KC-STO-03 | storeOperationsReturnTheServerBody, storeDoesNotExist, endpoints, updatingQueries, upsertSelectsItsOwnFunction, recordQueriesDecode, revisionQueriesDecode | — |
+| KC-STO-03 | storeOperationsReturnTheServerBody, storeDoesNotExist, endpoints, updatingQueries, upsertSelectsItsOwnFunction, recordQueriesDecode, revisionQueriesDecode | deleteMatchingRecords |
 | KC-STO-04 | findManyUsesRevisionContext, storedQueryRecordsUnwrapOnce, recordQueriesDecode | findManyAtRevision |
 | KC-STO-05 | — | subtreeHistoryWithAndWithoutHashes |
 
@@ -204,8 +209,9 @@ those scenarios ran or exhaust every edge case.
 
 ## Known server-side divergences (not fixed here)
 
-Measured against `sirixdb/sirix:latest` (digest
-`sha256:563334f9…`, pulled 2026-12-04). These are reported upstream, not worked
+Measured against the image pinned by `SIRIX_IMAGE` in
+[the build workflow](../.github/workflows/build.yml), pulled 2026-12-04 as
+`sirixdb/sirix:latest`. These are reported upstream, not worked
 around in the client, because a workaround would outlive the defect.
 
 | # | Observation |

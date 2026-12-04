@@ -30,9 +30,18 @@ val sirix = Sirix.connectAnonymously("http://localhost:9443")
 
 ## Installing
 
+For publication status, see [release readiness](RELEASING.md#readiness).
+To use the current source checkout locally, run `./gradlew publishToMavenLocal`
+and add the snapshot to your application:
+
 ```kotlin
+repositories {
+    mavenLocal()
+    mavenCentral()
+}
+
 dependencies {
-    implementation("io.sirix:sirix-kotlin-client:1.0.0")
+    implementation("io.sirix:sirix-kotlin-client:1.0.0-SNAPSHOT")
 }
 ```
 
@@ -47,7 +56,7 @@ Jackson tree rather than a second representation you have to convert.
 |---|---|
 | Databases | create, list (with or without resources), delete, delete all |
 | Resources | create (single or multipart bulk), read, update, delete, existence check |
-| Time travel | read any revision by number or timestamp, a range of revisions, the commit history, the path summary |
+| Time travel | read any revision by number or timestamp, a range of revisions, the commit history, the path summary, revert |
 | Diffs | between two revisions, optionally with the inserted data |
 | Queries | JSONiq/XQuery with sequence windows, commit metadata and query plans |
 | Concurrency | `If-Match` preconditions, with the node hash fetched for you when you do not pass one |
@@ -70,7 +79,7 @@ one:
 var cursor: Long? = null
 do {
     val page = books.readRecordPage(nextTopLevelNodes = 100, startNodeKey = cursor)
-    page.records.forEach { handle(it.value) }
+    page.values().forEach { handle(it) }
     cursor = page.nextStartNodeKey
 } while (cursor != null)
 ```
@@ -85,20 +94,27 @@ for ever.
 
 ### Errors
 
-Every failure is a `SirixHttpClientException` carrying the status, the server's
-own message and the raw body, with a subtype per status so you can branch
-without parsing strings:
+HTTP errors raise `SirixHttpClientException` with the status, the server's
+message when available and the raw body. Specific subtypes cover 400, 401,
+403, 404 and 5xx; other HTTP statuses use the base type. Existence checks
+return `false` for unsuccessful HTTP responses.
 
 ```kotlin
 try {
-    books.update(nodeId = 2, data = "…", insert = InsertPosition.AS_FIRST_CHILD, ifMatch = staleHash)
+    books.update(nodeId = 2, data = """{"title":"Hamlet"}""", insert = InsertPosition.AS_RIGHT_SIBLING, ifMatch = staleHash)
 } catch (e: SirixBadRequestException) {
-    // Someone else committed first — re-read and retry.
+    // Inspect e.serverMessage: 400 can mean a stale hash or invalid input.
 }
 ```
 
 `SirixNotFoundException`, `SirixUnauthorizedException`, `SirixForbiddenException`,
-`SirixServerException` and `SirixResponseDecodingException` cover the rest.
+`SirixServerException` distinguish those HTTP errors.
+`SirixResponseDecodingException` reports invalid responses detected by the
+transport decoder; helpers that decode Jackson trees can propagate Jackson
+exceptions. Transport failures, including refusal to replay a resource query,
+propagate as `java.io.IOException`. After an ambiguous write or query failure,
+follow the [transport retry contract](docs/CONTRACT.md#1-transport-and-authentication)
+before retrying explicitly.
 
 ## Which server does it speak to?
 

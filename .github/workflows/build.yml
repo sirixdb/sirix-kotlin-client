@@ -123,15 +123,15 @@ jobs:
         if: failure()
         run: |
           {
-            echo '### Wire drift against `sirixdb/sirix:latest`'
+            echo "### Wire drift against \`sirixdb/sirix:latest\`"
             echo
             echo 'The integration suite passes against the digest pinned in'
-            echo '`.github/workflows/build.yml` but fails against the current server image:'
+            echo "\`.github/workflows/build.yml\` but fails against the current server image:"
             echo
             echo '```'
             docker inspect --format '{{index .RepoDigests 0}}' sirixdb/sirix:latest || true
             echo '```'
             echo
-            echo 'Re-measure the affected requirement, update `docs/CONTRACT.md`'
+            echo "Re-measure the affected requirement, update \`docs/CONTRACT.md\`"
             echo 'and the pinned digest together.'
           } >> "$GITHUB_STEP_SUMMARY"

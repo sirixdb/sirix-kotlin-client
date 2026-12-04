@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Starts a SirixDB server for the integration suite and waits until it answers.
 #
-# `auth.mode=none` is the mode docs/QUICKSTART.md advertises for local use and
+# `auth.mode=none` is the mode README.md advertises for local use and
 # the one the suite's anonymous connection targets; it needs no Keycloak, so a
 # CI run stays a single container.
 set -euo pipefail
