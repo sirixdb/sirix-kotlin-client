@@ -1,143 +1,297 @@
 package io.sirix.ktsirix
 
-import com.fasterxml.jackson.core.type.TypeReference
+import com.fasterxml.jackson.databind.JsonNode
 import io.sirix.ktsirix.util.DefaultObjectMapper
+import java.time.Instant
 
-private val queryFunctionInclude = """
-    declare function local:q(${'$'}i, ${'$'}q) {
-    let ${'$'}m := for ${'$'}k in jn:keys(${'$'}q) return if (not(empty(${'$'}i.${'$'}k))) then deep-equal(${'$'}i.${'$'}k, ${'$'}q.${'$'}k) else false()
-     return empty(index-of(${'$'}m, false()))
-    };
-""".trimIndent()
-
-private val upsertFunctionInclude = """
-    declare %updating function local:upsert-fields(${'$'}r, ${'$'}u) {
-    for ${'$'}key in bit:fields(${'$'}u) return if (empty(${'$'}r.${'$'}key)) then insert json ${'$'}u into ${'$'}r
-     else replace json value of ${'$'}r.${'$'}key with ${'$'}u.${'$'}key
-    };
-""".trimIndent()
-
-private val updateFunctionInclude = """
-    declare %updating function local:update-fields(${'$'}r, ${'$'}u) {
-    for ${'$'}key in bit:fields(${'$'}u) return replace json value of ${'$'}r.${'$'}key with ${'$'}u.${'$'}key
-    };
-""".trimIndent()
-
-class JsonStore(
-    private val dbName: String, private val dbType: DbType, private val storeName: String, private val root: String, private val client: ApiClient, private val authManager: AuthenticationManager
+/**
+ * A JSON resource used as a record store, with JSONiq helpers for inserting,
+ * querying, updating and deleting records.
+ *
+ * Mutations send JSONiq to `POST /`; reads use the resource endpoints
+ * (KC-STO-03 in `docs/CONTRACT.md`). Values interpolated into JSONiq **string
+ * literals** go through [jsoniqLiteral] (KC-STO-01), so payload text cannot
+ * become expression text.
+ *
+ * [root] is the exception: it is a JSONiq **path expression** appended to the
+ * document, not a literal, so it is the caller's own JSONiq. Pass only paths
+ * you control.
+ */
+public class JsonStore(
+    public val dbName: String,
+    public val dbType: DbType,
+    public val storeName: String,
+    public val root: String,
+    private val client: ApiClient,
+    private val authManager: AuthenticationManager,
 ) {
+    private val mapper = DefaultObjectMapper.instance
 
-    fun insertOne(record: String): String? {
-        val query = "append json jn:parse('$record') into jn:doc('$dbName','$storeName')$root"
-        return client.executeTextQuery(query, authManager.getAccessToken())
+    private fun token(): String? = authManager.getAccessToken()
+
+    private val document: String
+        get() = "jn:doc(${jsoniqLiteral(dbName)},${jsoniqLiteral(storeName)})$root"
+
+    // ---------------------------------------------------------- lifecycle ---
+
+    /** `HEAD /{database}/{resource}` — whether the store exists. */
+    public fun exists(): Boolean = client.resourceExists(dbName, dbType, storeName, token())
+
+    /** `PUT /{database}/{resource}` — creates the store from [data]. */
+    public fun create(
+        data: String,
+        hashType: HashType? = null,
+        commitMessage: String? = null,
+        commitTimestamp: Instant? = null,
+    ): String? =
+        client.createResource(
+            dbName,
+            dbType,
+            storeName,
+            data,
+            CreateOptions(hashType = hashType, commitMessage = commitMessage, commitTimestamp = commitTimestamp),
+            token(),
+        )
+
+    /** `GET /{database}/{resource}/history` — the store's revisions, newest first. */
+    public fun resourceHistory(): List<Commit> = client.history(dbName, storeName, HistoryOptions.ALL, token())
+
+    // ------------------------------------------------------------- insert ---
+
+    /** Appends one record to the store. */
+    public fun insertOne(record: String): String? =
+        executeQuery("append json jn:parse(${jsoniqLiteral(record)}) into $document")
+
+    /** Appends every record of [records] to the store in one updating query. */
+    public fun insertMany(records: List<String>): String? {
+        val array = records.joinToString(prefix = "[", separator = ", ", postfix = "]")
+        return executeQuery(
+            """
+            let ${'$'}doc := $document
+            for ${'$'}i in jn:parse(${jsoniqLiteral(array)}) return append json ${'$'}i into ${'$'}doc
+            """.trimIndent(),
+        )
     }
 
-    fun insertMany(records: List<String>): String? {
-        val recordsString = records.joinToString(prefix = "[", separator = ", ", postfix = "]")
-        val query = """
-            let ${'$'}doc := jn:doc('$dbName','$storeName')$root
-            for ${'$'}i in jn:parse('$recordsString') return append json ${'$'}i into ${'$'}doc
-        """.trimIndent()
-        return client.executeTextQuery(query, authManager.getAccessToken())
-    }
+    // --------------------------------------------------------------- read ---
 
-    fun exists(): Boolean = client.resourceExists(dbName, dbType, storeName, authManager.getAccessToken())
+    /** The record at [nodeKey], as the raw response body. */
+    public fun findByKey(
+        nodeKey: Long,
+        revision: Revision? = null,
+    ): String? =
+        client.readResource(
+            dbName,
+            dbType,
+            storeName,
+            ReadOptions(nodeId = nodeKey, revision = revision),
+            token(),
+        )
 
-    fun create(data: String): String? = client.createResource(dbName, dbType, storeName, data, authManager.getAccessToken())
+    /** Every record matching [queryMatch], a JSON object of fields that must be equal. */
+    public fun findMany(
+        queryMatch: String,
+        revision: Revision? = null,
+    ): List<JsonNode> =
+        queryRecords(
+            """
+            $QUERY_FUNCTION
+            for ${'$'}i in ${'$'}${'$'}$root where local:q(${'$'}i, jn:parse(${jsoniqLiteral(queryMatch)})) return ${'$'}i
+            """.trimIndent(),
+            revision,
+        )
 
-    fun resourceHistory(): List<Commit> = client.history(dbName, dbType, storeName, authManager.getAccessToken(), object : TypeReference<HistoryCommit>() {}).history
-
-    fun historyEmbed(nodeKey: Int, revision: Revision? = null): List<Revision> {
-        val query = """
-            let ${'$'}node := sdb:select-item(${'$'}${'$'}, $nodeKey) let ${'$'}result := for ${'$'}rev in jn:all-times(${'$'}node)
+    /**
+     * Every revision in which the subtree at [nodeKey] changed, with the node's
+     * state in each.
+     */
+    public fun historyEmbed(
+        nodeKey: Long,
+        revision: Revision? = null,
+    ): List<RevisionData> =
+        queryRevisions(
+            """
+            let ${'$'}node := sdb:select-item(${'$'}${'$'}, $nodeKey)
+            let ${'$'}result := for ${'$'}rev in jn:all-times(${'$'}node)
              return if (not(exists(jn:previous(${'$'}rev)))) then ${'$'}rev
-             else if (sdb:hash(${'$'}rev) ne sdb:hash(jn:previous(${'$'}rev))) then ${'$'}rev
-             else () return ${'$'}result
-        """.trimIndent()
-        return readResource(query, revision, object : TypeReference<HistoryRevision>() {}).rest
+             else if (not(deep-equal(${'$'}rev, jn:previous(${'$'}rev)))) then ${'$'}rev
+             else ()
+            return ${'$'}result
+            """.trimIndent(),
+            revision,
+        )
+
+    /** Every revision of the node at [nodeKey], from `sdb:item-history`. */
+    public fun historyRevision(
+        nodeKey: Long,
+        revision: Revision? = null,
+    ): List<RevisionData> =
+        queryRevisions("sdb:item-history(sdb:select-item(${'$'}${'$'}, $nodeKey))", revision)
+
+    /**
+     * The revision coordinates — number and timestamp, without the data — of
+     * every revision in which the subtree at [nodeKey] changed.
+     */
+    public fun historySubtreeRevision(
+        nodeKey: Long,
+        revision: Revision? = null,
+    ): List<RevisionData> {
+        val coordinates =
+            """{"revisionNumber": sdb:revision(${'$'}rev), "revisionTimestamp": xs:string(sdb:timestamp(${'$'}rev))}"""
+        return queryRevisions(
+            """
+            let ${'$'}node := sdb:select-item(${'$'}${'$'}, $nodeKey)
+            let ${'$'}result := for ${'$'}rev in jn:all-times(${'$'}node)
+             return if (not(exists(jn:previous(${'$'}rev)))) then $coordinates
+             else if (not(deep-equal(${'$'}rev, jn:previous(${'$'}rev)))) then $coordinates
+             else ()
+            return ${'$'}result
+            """.trimIndent(),
+            revision,
+        )
     }
 
-    fun historyRevision(nodeKey: Int, revision: Revision? = null): List<Revision> {
-        val query = "sdb:item-history(sdb:select-item(\$\$, $nodeKey))"
-        return readResource(query, revision, object : TypeReference<HistoryRevision>() {}).rest
+    // ------------------------------------------------------------- update ---
+
+    /**
+     * Applies the fields of [update] to the record at [nodeKey].
+     *
+     * @param upsert insert a field the record does not have yet, instead of
+     *   only replacing fields it already has.
+     */
+    public fun updateByKey(
+        nodeKey: Long,
+        update: String,
+        upsert: Boolean = true,
+    ): String? =
+        executeQuery(
+            """
+            ${fieldFunction(upsert)}
+            let ${'$'}rec := sdb:select-item(jn:doc(${jsoniqLiteral(dbName)},${jsoniqLiteral(storeName)}),$nodeKey)
+            return local:${fieldFunctionName(upsert)}(${'$'}rec, jn:parse(${jsoniqLiteral(update)}))
+            """.trimIndent(),
+        )
+
+    /** Applies the fields of [update] to every record matching [queryMatch]. */
+    public fun updateMany(
+        queryMatch: String,
+        update: String,
+        upsert: Boolean = true,
+    ): String? =
+        executeQuery(
+            """
+            $QUERY_FUNCTION
+            ${fieldFunction(upsert)}
+            for ${'$'}i in $document where local:q(${'$'}i, jn:parse(${jsoniqLiteral(queryMatch)}))
+            return local:${fieldFunctionName(upsert)}(${'$'}i, jn:parse(${jsoniqLiteral(update)}))
+            """.trimIndent(),
+        )
+
+    // ------------------------------------------------------------- delete ---
+
+    /** Removes [fields] from the record at [nodeKey]. */
+    public fun deleteFieldsByKey(
+        nodeKey: Long,
+        fields: List<String>,
+    ): String? =
+        executeQuery(
+            """
+            let ${'$'}obj := sdb:select-item(jn:doc(${jsoniqLiteral(dbName)},${jsoniqLiteral(storeName)}),$nodeKey)
+            let ${'$'}fields := ${fields.toJsoniqArray()}
+            for ${'$'}i in ${'$'}fields return delete json ${'$'}obj.${'$'}i
+            """.trimIndent(),
+        )
+
+    /** Removes [fields] from every record matching [queryMatch]. */
+    public fun deleteFields(
+        queryMatch: String,
+        fields: List<String>,
+    ): String? =
+        executeQuery(
+            """
+            $QUERY_FUNCTION
+            let ${'$'}fields := ${fields.toJsoniqArray()}
+            for ${'$'}rec in $document where local:q(${'$'}rec, jn:parse(${jsoniqLiteral(queryMatch)}))
+            return for ${'$'}i in ${'$'}fields return delete json ${'$'}rec.${'$'}i
+            """.trimIndent(),
+        )
+
+    /** Removes every record matching [queryMatch]. */
+    public fun deleteRecords(queryMatch: String): String? =
+        executeQuery(
+            """
+            $QUERY_FUNCTION
+            let ${'$'}doc := $document
+             let ${'$'}m := for ${'$'}i at ${'$'}pos in ${'$'}doc where local:q(${'$'}i, jn:parse(${jsoniqLiteral(
+                queryMatch,
+            )})) return ${'$'}pos - 1
+             for ${'$'}i in ${'$'}m order by ${'$'}i descending return delete json ${'$'}doc[${'$'}i]
+            """.trimIndent(),
+        )
+
+    // ----------------------------------------------------------- plumbing ---
+
+    private fun executeQuery(query: String): String? = client.executeQuery(QueryRequest(query), token())
+
+    private fun queryRecords(
+        query: String,
+        revision: Revision?,
+    ): List<JsonNode> {
+        val body = readWithQuery(query, revision) ?: return emptyList()
+        return mapper.readValue(body, QueryResult::class.java).rest.map { it.required("revision") }
     }
 
-    fun historySubtreeRevision(nodeKey: Int, revision: Revision? = null): List<SubtreeRevision> {
-        val revisionData = """{"revisionNumber": sdb:revision(${'$'}rev), "revisionTimestamp": xs:string(sdb:timestamp(${'$'}rev))}"""
-        val query = """
-            let ${'$'}node := sdb:select-item(${'$'}${'$'}, $nodeKey) let ${'$'}result := for ${'$'}rev in jn:all-times(${'$'}node)"
-             return if (not(exists(jn:previous(${'$'}rev)))) then {revision_data}
-             else if (sdb:hash(${'$'}rev) ne sdb:hash(jn:previous(${'$'}rev))) then $revisionData
-             else () return ${'$'}result
-        """.trimIndent()
-        return readResource(query, revision, object : TypeReference<HistorySubtreeRevision>() {}).rest
+    private fun queryRevisions(
+        query: String,
+        revision: Revision?,
+    ): List<RevisionData> {
+        val body = readWithQuery(query, revision) ?: return emptyList()
+        val envelope = mapper.readTree(body).get("rest") ?: return emptyList()
+        return envelope.map { mapper.treeToValue(it, RevisionData::class.java) }
     }
 
-    fun findByKey(nodeKey: Int, revision: Revision?): String? {
-        val params = mutableMapOf("nodeId" to nodeKey.toString())
-        revision?.toParamsMap()?.let(params::putAll)
-        return client.readResourceAsString(dbName, dbType, storeName, params, authManager.getAccessToken())
+    private fun readWithQuery(
+        query: String,
+        revision: Revision?,
+    ): String? =
+        client.readResource(
+            dbName,
+            dbType,
+            storeName,
+            ReadOptions(revision = revision, query = query),
+            token(),
+        )
+
+    private fun fieldFunction(upsert: Boolean): String = if (upsert) UPSERT_FUNCTION else UPDATE_FUNCTION
+
+    private fun fieldFunctionName(upsert: Boolean): String = if (upsert) "upsert-fields" else "update-fields"
+
+    private fun List<String>.toJsoniqArray(): String = "jn:parse(${jsoniqLiteral(mapper.writeValueAsString(this))})"
+
+    public companion object {
+        public fun jsoniqLiteral(value: String): String = "'" + value.replace("&", "&amp;").replace("'", "''") + "'"
+
+        private val QUERY_FUNCTION =
+            """
+            declare function local:q(${'$'}i, ${'$'}q) {
+            let ${'$'}m := for ${'$'}k in jn:keys(${'$'}q) return if (not(empty(${'$'}i.${'$'}k))) then deep-equal(${'$'}i.${'$'}k, ${'$'}q.${'$'}k) else false()
+             return empty(index-of(${'$'}m, false()))
+            };
+            """.trimIndent()
+
+        private val UPSERT_FUNCTION =
+            """
+            declare %updating function local:upsert-fields(${'$'}r, ${'$'}u) {
+            for ${'$'}key in bit:fields(${'$'}u) return if (empty(${'$'}r.${'$'}key)) then insert json ${'$'}u into ${'$'}r
+             else replace json value of ${'$'}r.${'$'}key with ${'$'}u.${'$'}key
+            };
+            """.trimIndent()
+
+        private val UPDATE_FUNCTION =
+            """
+            declare %updating function local:update-fields(${'$'}r, ${'$'}u) {
+            for ${'$'}key in bit:fields(${'$'}u) return replace json value of ${'$'}r.${'$'}key with ${'$'}u.${'$'}key
+            };
+            """.trimIndent()
     }
-
-    private fun <T> readResource(query: String, revision: Revision? = null, tClass: TypeReference<T>): T {
-        val params = mutableMapOf("query" to query)
-        revision?.toParamsMap()?.let(params::putAll)
-        return client.readResource(dbName, dbType, storeName, params, authManager.getAccessToken(), tClass)
-    }
-
-    // TODO: add prepare find all and find all methods
-
-    fun updateByKey(nodeKey: Int, update: String, upsert: Boolean = true): String? {
-        val query = """
-            ${upsertOrUpdateQuery(upsert)}
-            let ${'$'}rec := sdb:select-item(jn:doc('$dbName','$storeName'),$nodeKey) 
-            return local:${if (upsert) "upsert" else "update"}-fields(${'$'}rec, ${update.toJsonParse()})
-        """.trimIndent()
-        return client.executeTextQuery(query, authManager.getAccessToken())
-    }
-
-    fun updateMany(queryMatch: String, update: String, upsert: Boolean = true): String? {
-        val query = """
-            $queryFunctionInclude${upsertOrUpdateQuery(upsert)}
-            for ${'$'}i in jn:doc('$dbName','$storeName')$root where local:q(${'$'}i, ${queryMatch.toJsonParse()})
-            return local:${if (upsert) "upsert" else "update"}-fields(${'$'}i, ${update.toJsonParse()})
-        """.trimIndent()
-        return client.executeTextQuery(query, authManager.getAccessToken())
-    }
-
-    fun deleteFieldsByKey(nodeKey: Int, fields: List<String>): String? {
-        val query = """
-            let ${'$'}obj := sdb:select-item(jn:doc('$dbName','$storeName'),$nodeKey)
-             let ${'$'}update := ${fields.toJsonParse()}
-             for ${'$'}i in ${'$'}fields return delete json ${'$'}obj.${'$'}i
-        """.trimIndent()
-        return client.executeTextQuery(query, authManager.getAccessToken())
-    }
-
-    fun deleteField(queryMatch: String, fields: List<String>): String? {
-        val query = """
-            $queryFunctionInclude
-            let ${'$'}records := for ${'$'}i in jn:doc('$dbName','$storeName')$root
-             where local:q(${'$'}i, ${queryMatch.toJsonParse()}) return ${'$'}i
-             let ${'$'}fields := ${fields.toJsonParse()}
-             for ${'$'}i in ${'$'}fields return delete json ${'$'}records.${'$'}i
-        """.trimIndent()
-        return client.executeTextQuery(query, authManager.getAccessToken())
-    }
-
-    fun deleteRecords(queryMatch: String): String? {
-        val query = """
-            $queryFunctionInclude
-            let ${'$'}doc := jn:doc('$dbName','$storeName')$root
-             let ${'$'}m := for ${'$'}i at ${'$'}pos in ${'$'}doc where local:q(${'$'}i, ${queryMatch.toJsonParse()}) return ${'$'}pos - 1
-             for ${'$'}i in ${'$'}m order by ${'$'}i descending return delete json ${'$'}doc[[${'$'}i]]
-        """.trimIndent()
-        return client.executeTextQuery(query, authManager.getAccessToken())
-    }
-
-    private fun upsertOrUpdateQuery(upsert: Boolean): String = if (upsert) upsertFunctionInclude else updateFunctionInclude
-
-    private fun String.toJsonParse(): String = "jn:parse('$this')"
-
-    private fun List<String>.toJsonParse(): String = "jn:parse('${DefaultObjectMapper.writeValueAsString(this)}')"
 }
