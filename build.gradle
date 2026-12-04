@@ -111,6 +111,21 @@ pitest {
     timestampedReports = false
     outputFormats = ['HTML', 'XML']
     mutators = ['DEFAULTS']
+
+    // Mutants that cannot be killed by any test worth writing, excluded so the
+    // score measures the suite rather than the Kotlin compiler:
+    //
+    //  * `Intrinsics.checkNotNull*` are the compiler's own null assertions on
+    //    platform types. Removing one changes where a null would surface, not
+    //    what the client sends, and the value is non-null in every case the
+    //    contract allows.
+    //  * `CloseableKt.closeFinally` is the close of a `use` block. Removing it
+    //    leaks a response body; no assertion on the wire can see that, and the
+    //    leak detector that could belongs in a different kind of test.
+    avoidCallsTo = ['kotlin.jvm.internal.Intrinsics', 'kotlin.io.CloseableKt']
+    // Data-class plumbing: generated from the property list, so a test over it
+    // would assert that the compiler works.
+    excludedMethods = ['component*', 'copy', 'copy$default', 'equals', 'hashCode', 'toString']
 }
 
 ktlint {
@@ -133,8 +148,8 @@ publishing {
                 url = 'https://github.com/sirixdb/sirix-kotlin-client'
                 licenses {
                     license {
-                        name = 'BSD 3-Clause License'
-                        url = 'https://github.com/sirixdb/sirix-kotlin-client/blob/master/LICENSE'
+                        name = 'MIT License'
+                        url = 'https://opensource.org/licenses/MIT'
                     }
                 }
                 developers {

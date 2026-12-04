@@ -115,7 +115,8 @@ XML database.
 | ID | Requirement |
 |---|---|
 | **KC-STO-01** | Database names, resource names and JSON payloads interpolated into a JSONiq string literal are escaped by doubling `'`, so a value containing a single quote cannot terminate the literal or inject an expression. |
-| **KC-STO-02** | `deleteFieldsByKey` and `deleteField` iterate the field list they declare; neither references an undeclared variable. |
+| **KC-STO-02** | `deleteFieldsByKey` and `deleteFields` iterate the field list they declare; neither references an undeclared variable. |
+| **KC-STO-03** | Each store operation uses the endpoint its effect requires: existence is `HEAD /{db}/{res}`, creation `PUT /{db}/{res}`, the store's history `GET /{db}/{res}/history`, a key lookup a `nodeId` read, a match query a `query` read, and every insert, update or delete an updating query on `POST /`. A read that answers no body, or a body without the `rest` envelope, is an empty result and not a failure — an updating query answers exactly that. |
 
 ---
 

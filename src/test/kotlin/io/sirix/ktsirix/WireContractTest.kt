@@ -10,6 +10,7 @@ import assertk.assertions.isFalse
 import assertk.assertions.isNotNull
 import assertk.assertions.isNull
 import assertk.assertions.isTrue
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -240,6 +241,66 @@ class WireContractTest {
         fun anonymousManager() {
             assertThat(AuthenticationManager.anonymous().isAnonymous).isTrue()
             assertThat(AuthenticationManager.anonymous().getAccessToken()).isNull()
+
+            // And a credentialed one does not claim to be anonymous: that flag
+            // is what decides whether a token is fetched at all.
+            server.enqueue(json(TOKEN_KEYCLOAK))
+            val credentialed = AuthenticationManager(USER, PASSWORD, client())
+            assertThat(credentialed.isAnonymous).isFalse()
+            assertThat(credentialed.getAccessToken()).isEqualTo("keycloak-access-token")
+            assertThat(nextRequest().url.encodedPath).isEqualTo("/token")
+        }
+
+        @Test
+        @DisplayName("KC-AUTH-06: logging out an anonymous or unused session sends nothing")
+        fun logoutWithoutASession() {
+            AuthenticationManager.anonymous().logout()
+            AuthenticationManager(USER, PASSWORD, client()).logout()
+
+            assertThat(server.requestCount).isEqualTo(0)
+        }
+
+        @Test
+        @DisplayName("KC-AUTH-07: the renewal leeway retires a token that would expire in flight")
+        fun renewalLeewayBoundary() {
+            val now = Instant.parse("2024-01-10T08:00:00Z")
+
+            fun usableWith(expiresIn: Long) =
+                TokenResponse(accessToken = "t", expiresIn = expiresIn)
+                    .toAccessToken(now)
+                    .isUsableAt(now)
+
+            // The leeway is 5 seconds: shorter than one round trip is not
+            // usable, because the token would expire on the way out.
+            assertThat(usableWith(4)).isFalse()
+            assertThat(usableWith(5)).isFalse()
+            assertThat(usableWith(6)).isTrue()
+            // No expiry at all means the server never said it expires.
+            assertThat(TokenResponse(accessToken = "t").toAccessToken(now).isUsableAt(now)).isTrue()
+        }
+
+        @Test
+        @DisplayName("KC-AUTH-08: the logout payload carries exactly the fields the token had")
+        fun logoutPayloadFields() {
+            val full =
+                MAPPER
+                    .readValue(TOKEN_KEYCLOAK, TokenResponse::class.java)
+                    .logoutPayload()["principal"] as Map<*, *>
+            assertThat(full["token_type"]).isEqualTo("Bearer")
+            assertThat(full["expires_in"]).isEqualTo(300L)
+            assertThat(full["refresh_expires_in"]).isEqualTo(1800L)
+            assertThat(full["scope"]).isEqualTo("profile email")
+            assertThat(full["refresh-token"]).isEqualTo("keycloak-refresh-token")
+
+            // Fields the token did not carry are absent rather than null, and
+            // unrecognised ones are passed back as the server sent them.
+            val sparse =
+                MAPPER
+                    .readValue(TOKEN_AUTH_MODE_NONE, TokenResponse::class.java)
+                    .logoutPayload()["principal"] as Map<*, *>
+            assertThat(sparse.keys.map { it.toString() }).doesNotContain("expires_in")
+            assertThat(sparse.keys.map { it.toString() }).doesNotContain("refresh-token")
+            assertThat(sparse["preferred_username"]).isEqualTo("admin")
         }
     }
 
@@ -729,6 +790,50 @@ class WireContractTest {
         }
 
         @Test
+        @DisplayName("KC-TYP-05: an array of unnamed members unwraps to an array, a scalar to itself")
+        fun metadataUnwrapsEachContainerKind() {
+            // The server distinguishes the two containers only by whether its
+            // members carry a key, so each branch needs its own case.
+            server.enqueue(
+                json(
+                    """{"metadata":{"nodeKey":1,"type":"ARRAY"},"value":[
+                        {"metadata":{"nodeKey":2,"type":"NUMBER_VALUE"},"value":1},
+                        {"metadata":{"nodeKey":3,"type":"STRING_VALUE"},"value":"two"}]}""",
+                ),
+            )
+            assertThat(MAPPER.writeValueAsString(resource().readMetadata().toDocument()))
+                .isEqualTo("""[1,"two"]""")
+            nextRequest()
+
+            server.enqueue(json("""{"metadata":{"nodeKey":2,"type":"NUMBER_VALUE"},"value":42}"""))
+            assertThat(MAPPER.writeValueAsString(resource().readMetadata().toDocument())).isEqualTo("42")
+            nextRequest()
+
+            server.enqueue(json("""{"metadata":{"nodeKey":1,"type":"OBJECT"},"value":[]}"""))
+            assertThat(MAPPER.writeValueAsString(resource().readMetadata().toDocument())).isEqualTo("{}")
+            nextRequest()
+
+            server.enqueue(json("""{"metadata":{"nodeKey":1,"type":"ARRAY"},"value":[]}"""))
+            assertThat(MAPPER.writeValueAsString(resource().readMetadata().toDocument())).isEqualTo("[]")
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-RES-11: a page's records unwrap to the documents they describe")
+        fun recordPageValues() {
+            server.enqueue(
+                json(
+                    """{"metadata":{"nodeKey":1},"value":[
+                        {"metadata":{"nodeKey":2},"value":[{"key":"a","metadata":{"nodeKey":3},"value":1}]}]}""",
+                ),
+            )
+            val page = resource().readRecordPage(nextTopLevelNodes = 2)
+
+            assertThat(MAPPER.writeValueAsString(page.values())).isEqualTo("""[{"a":1}]""")
+            nextRequest()
+        }
+
+        @Test
         @DisplayName("KC-TYP-05: without the node type an empty container cannot be told apart, and stays an array")
         fun metadataUnwrapsWithoutTypes() {
             server.enqueue(json("""{"metadata":{"nodeKey":1},"value":[{"key":"a","metadata":{"nodeKey":2},"value":[]}]}"""))
@@ -1084,11 +1189,30 @@ class WireContractTest {
             val operations = resource().diff(firstRevision = 1, secondRevision = 2).diffs
 
             assertThat(operations).hasSize(3)
-            assertThat(operations[0].delete!!.nodeKey).isEqualTo(5L)
-            assertThat(operations[1].update!!.type).isEqualTo(DataType.STRING)
-            assertThat(operations[1].update!!.value!!.asText()).isEqualTo("new")
-            assertThat(operations[2].replace!!.oldNodeKey).isEqualTo(7L)
-            assertThat(operations[2].replace!!.newNodeKey).isEqualTo(11L)
+
+            // Every field of every kind, because a field that decodes into
+            // nothing is indistinguishable from one the server never sent.
+            val delete = operations[0].delete!!
+            assertThat(delete.nodeKey).isEqualTo(5L)
+            assertThat(delete.deweyID).isEqualTo("1.3.5")
+            assertThat(delete.depth).isEqualTo(2)
+
+            val update = operations[1].update!!
+            assertThat(update.nodeKey).isEqualTo(6L)
+            assertThat(update.deweyID).isEqualTo("1.3.7")
+            assertThat(update.depth).isEqualTo(3)
+            assertThat(update.name).isEqualTo("title")
+            assertThat(update.type).isEqualTo(DataType.STRING)
+            assertThat(update.value!!.asText()).isEqualTo("new")
+
+            val replace = operations[2].replace!!
+            assertThat(replace.oldNodeKey).isEqualTo(7L)
+            assertThat(replace.newNodeKey).isEqualTo(11L)
+            assertThat(replace.deweyID).isEqualTo("1.3.9")
+            assertThat(replace.depth).isEqualTo(4)
+            assertThat(replace.type).isEqualTo(DataType.JSON_FRAGMENT)
+            // The server sends the fragment as a JSON string, not as inline JSON.
+            assertThat(replace.data!!.asText()).isEqualTo("[1,2]")
         }
 
         @Test
@@ -1258,6 +1382,463 @@ class WireContractTest {
     // ----------------------------------------------------------- json store ---
 
     @Nested
+    @DisplayName("plumbing")
+    inner class Plumbing {
+        @Test
+        @DisplayName("KC-ERR-03: an empty body where one is required is a decoding failure, not a null")
+        fun emptyBodyWhereOneIsRequired() {
+            fun emptyFor(block: () -> Unit) {
+                server.enqueue(MockResponse.Builder().code(200).build())
+                assertThrows(SirixResponseDecodingException::class.java) { block() }
+                nextRequest()
+            }
+
+            emptyFor { resource().readTree() }
+            emptyFor { resource().readMetadata() }
+            emptyFor { resource().readRevisions(Revision.of(1), Revision.of(2)) }
+            emptyFor { sirix().queryWithPlan("1") }
+
+            // Two reads are deliberately not failures. No records past the end
+            // of a resource is a legitimate answer, and an updating query
+            // answers no body at all — so neither may throw.
+            server.enqueue(MockResponse.Builder().code(200).build())
+            assertThat(resource().readRecords(nextTopLevelNodes = 2)).isEmpty()
+            nextRequest()
+
+            server.enqueue(MockResponse.Builder().code(200).build())
+            assertThat(sirix().queryResult("delete json jn:doc('d','r')[[0]]")).isEmpty()
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-ERR-01: a failure with a blank or message-less body still carries its status")
+        fun errorWithoutAMessage() {
+            server.enqueue(MockResponse.Builder().code(500).build())
+            val blank = assertThrows(SirixServerException::class.java) { sirix().health() }
+            assertThat(blank.statusCode).isEqualTo(500)
+            assertThat(blank.serverMessage).isNull()
+            nextRequest()
+
+            server.enqueue(
+                MockResponse
+                    .Builder()
+                    .code(400)
+                    .body("   ")
+                    .build(),
+            )
+            assertThat(assertThrows(SirixBadRequestException::class.java) { sirix().health() }.serverMessage).isNull()
+            nextRequest()
+
+            // Valid JSON without a `message`, and a `message` that is not a
+            // string, are both "no message" rather than a decoding failure.
+            server.enqueue(json("""{"statusCode":400}""").newBuilder().code(400).build())
+            assertThat(assertThrows(SirixBadRequestException::class.java) { sirix().health() }.serverMessage).isNull()
+            nextRequest()
+
+            server.enqueue(json("""{"message":{"nested":true}}""").newBuilder().code(400).build())
+            assertThat(assertThrows(SirixBadRequestException::class.java) { sirix().health() }.serverMessage).isNull()
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-RES-04: a read with no parameters sends no query string at all")
+        fun noParametersMeansNoQueryString() {
+            server.enqueue(json("[]"))
+            resource().read()
+
+            val request = nextRequest()
+            assertThat(request.url.querySize).isEqualTo(0)
+            assertThat(request.target).isEqualTo("/$DB/$RES")
+        }
+
+        @Test
+        @DisplayName("KC-RES-02: a HEAD carries the node and revision coordinates it is given")
+        fun headCoordinates() {
+            server.enqueue(
+                MockResponse
+                    .Builder()
+                    .code(200)
+                    .addHeader("ETag", "7")
+                    .build(),
+            )
+            resource().nodeHash(nodeId = 4L, revision = Revision.of(3))
+            val byNumber = nextRequest()
+            assertThat(byNumber.url.queryParameter("nodeId")).isEqualTo("4")
+            assertThat(byNumber.url.queryParameter("revision")).isEqualTo("3")
+
+            server.enqueue(
+                MockResponse
+                    .Builder()
+                    .code(200)
+                    .addHeader("ETag", "7")
+                    .build(),
+            )
+            resource().nodeHash(revision = Revision.at(Instant.parse(TIMESTAMP)))
+            val byTimestamp = nextRequest()
+            assertThat(byTimestamp.url.queryParameter("revision-timestamp")).isEqualTo(TIMESTAMP)
+            assertThat(byTimestamp.url.queryParameterNames).doesNotContain("nodeId")
+        }
+
+        @Test
+        @DisplayName("KC-RES-09: a delete carries the node id and the precondition it is given, and omits them otherwise")
+        fun deleteCoordinates() {
+            server.enqueue(MockResponse.Builder().code(204).build())
+            resource().delete(nodeId = 4L, ifMatch = 42L)
+            val targeted = nextRequest()
+            assertThat(targeted.url.queryParameter("nodeId")).isEqualTo("4")
+            assertThat(targeted.headers[IF_MATCH]).isEqualTo("42")
+
+            server.enqueue(MockResponse.Builder().code(204).build())
+            resource().delete()
+            val whole = nextRequest()
+            assertThat(whole.url.querySize).isEqualTo(0)
+            assertThat(whole.headers[IF_MATCH]).isNull()
+        }
+
+        @Test
+        @DisplayName("KC-RES-07: an update without a precondition sends no If-Match header")
+        fun updateWithoutPrecondition() {
+            // `ifMatch = 0` is a real hash, not "absent": only a hash-free
+            // resource has no precondition to send, and the client must not
+            // invent one.
+            server.enqueue(
+                MockResponse
+                    .Builder()
+                    .code(200)
+                    .addHeader("ETag", "7")
+                    .build(),
+            )
+            server.enqueue(json("[]"))
+            resource().update(nodeId = 2L, data = "1", insert = InsertPosition.AS_FIRST_CHILD)
+            nextRequest()
+            assertThat(nextRequest().headers[IF_MATCH]).isEqualTo("7")
+
+            server.enqueue(json("[]"))
+            resource().update(nodeId = 2L, data = "1", insert = InsertPosition.AS_FIRST_CHILD, ifMatch = 0L)
+            assertThat(nextRequest().headers[IF_MATCH]).isEqualTo("0")
+        }
+
+        @Test
+        @DisplayName("KC-PS-01: pathSummary omits the revision when it is not given")
+        fun pathSummaryWithoutRevision() {
+            server.enqueue(json(PATH_SUMMARY_BODY))
+            resource().pathSummary()
+
+            assertThat(nextRequest().url.querySize).isEqualTo(0)
+        }
+
+        @Test
+        @DisplayName("KC-DB-04: a bulk create with no parts is refused before a request is made")
+        fun bulkCreateNeedsParts() {
+            assertThrows(IllegalArgumentException::class.java) {
+                sirix().database(DB, DbType.JSON).createResources(emptyMap())
+            }
+            assertThat(server.requestCount).isEqualTo(0)
+        }
+
+        @Test
+        @DisplayName("KC-AUTH-01: the host is accepted with or without a trailing slash, and never empty")
+        fun hostNormalisation() {
+            listOf("http://localhost:9443", "http://localhost:9443/", "  http://localhost:9443  ").forEach { host ->
+                assertThat(SyncClient(host).toString()).isNotNull()
+            }
+            listOf("", "   ", "/").forEach { host ->
+                assertThrows(IllegalArgumentException::class.java) { SyncClient(host) }
+            }
+        }
+
+        @Test
+        @DisplayName("KC-SRV-01: a database type decodes from its wire name or its media type, and nothing else")
+        fun databaseTypeFromWire() {
+            assertThat(DbType.fromWire("json")).isEqualTo(DbType.JSON)
+            assertThat(DbType.fromWire("XML")).isEqualTo(DbType.XML)
+            assertThat(DbType.fromWire("application/json")).isEqualTo(DbType.JSON)
+            assertThat(DbType.fromWire("APPLICATION/XML")).isEqualTo(DbType.XML)
+            assertThrows(IllegalArgumentException::class.java) { DbType.fromWire("yaml") }
+            assertThrows(IllegalArgumentException::class.java) { DbType.fromWire("") }
+        }
+
+        @Test
+        @DisplayName("KC-TYP-05: a scalar node has no children")
+        fun scalarHasNoChildren() {
+            server.enqueue(json("""{"metadata":{"nodeKey":3,"type":"NUMBER_VALUE"},"value":42}"""))
+            assertThat(resource().readMetadata().children()).isEmpty()
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-RES-01: a write hands back the body the server answered with")
+        fun writesReturnTheServerBody() {
+            // Every write returns `String?` — the server's own answer. A caller
+            // that reads it must get it, and `null` must mean "no body" rather
+            // than "discarded on the way".
+            server.enqueue(json("""{"created":true}"""))
+            assertThat(resource().create("[]")).isEqualTo("""{"created":true}""")
+            nextRequest()
+
+            server.enqueue(json("""{"updated":true}"""))
+            assertThat(
+                resource().update(nodeId = 2L, data = "1", insert = InsertPosition.AS_FIRST_CHILD, ifMatch = 7L),
+            ).isEqualTo("""{"updated":true}""")
+            nextRequest()
+
+            server.enqueue(json("""{"rest":[7]}"""))
+            assertThat(resource().query("1+6")).isEqualTo("""{"rest":[7]}""")
+            nextRequest()
+
+            server.enqueue(MockResponse.Builder().code(201).build())
+            assertThat(resource().create("[]")).isNull()
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-STO-03: every store operation hands back the body the server answered with")
+        fun storeOperationsReturnTheServerBody() {
+            fun bodyOf(block: (JsonStore) -> String?): String? {
+                server.enqueue(json("""{"rest":["ok"]}"""))
+                val answer = block(store())
+                nextRequest()
+                return answer
+            }
+
+            val expected = """{"rest":["ok"]}"""
+            assertThat(bodyOf { it.create("[]") }).isEqualTo(expected)
+            assertThat(bodyOf { it.insertOne("""{"a":1}""") }).isEqualTo(expected)
+            assertThat(bodyOf { it.insertMany(listOf("""{"a":1}""")) }).isEqualTo(expected)
+            assertThat(bodyOf { it.updateByKey(2L, """{"a":1}""") }).isEqualTo(expected)
+            assertThat(bodyOf { it.updateMany("""{"a":1}""", """{"b":2}""") }).isEqualTo(expected)
+            assertThat(bodyOf { it.deleteFieldsByKey(2L, listOf("a")) }).isEqualTo(expected)
+            assertThat(bodyOf { it.deleteFields("""{"a":1}""", listOf("a")) }).isEqualTo(expected)
+            assertThat(bodyOf { it.deleteRecords("""{"a":1}""") }).isEqualTo(expected)
+        }
+
+        @Test
+        @DisplayName("KC-STO-03: a store reports a missing resource as absent, not as present")
+        fun storeDoesNotExist() {
+            server.enqueue(MockResponse.Builder().code(404).build())
+            assertThat(store().exists()).isFalse()
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-AUTH-06: an anonymous resource or store sends no Authorization header at all")
+        fun anonymousOperationsSendNoHeader() {
+            server.enqueue(json("[]"))
+            resource().readTree()
+            assertThat(nextRequest().headers["Authorization"]).isNull()
+
+            server.enqueue(json("""{"rest":[]}"""))
+            store().insertOne("""{"a":1}""")
+            // An empty bearer token is not "no token": the server would answer
+            // 401 rather than run the request as the anonymous principal.
+            assertThat(nextRequest().headers["Authorization"]).isNull()
+        }
+
+        @Test
+        @DisplayName("KC-ERR-03: an observability endpoint that answers no body is a decoding failure")
+        fun observabilityWithoutABody() {
+            server.enqueue(MockResponse.Builder().code(200).build())
+            assertThrows(SirixResponseDecodingException::class.java) { sirix().health() }
+            nextRequest()
+
+            server.enqueue(MockResponse.Builder().code(200).build())
+            assertThrows(SirixResponseDecodingException::class.java) { sirix().metrics() }
+            nextRequest()
+
+            server.enqueue(MockResponse.Builder().code(200).build())
+            assertThrows(SirixResponseDecodingException::class.java) { sirix().openApiSpecification() }
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-AUTH-01: an empty host is refused with a message that says so")
+        fun emptyHostMessage() {
+            // Not merely "some IllegalArgumentException": without the check,
+            // the URL parser throws its own, and the caller cannot tell an
+            // empty host from a malformed one.
+            val failure = assertThrows(IllegalArgumentException::class.java) { SyncClient("   ") }
+            assertThat(failure.message!!).contains("must not be empty")
+        }
+
+        @Test
+        @DisplayName("KC-RES-07, KC-RES-09: a write with no precondition sends no If-Match header")
+        fun clientLevelOptionalHeaders() {
+            // Driven through the client directly: `Resource` always resolves a
+            // precondition first, so the no-precondition path is only reachable
+            // here — and it is the path a hash-free resource takes.
+            server.enqueue(json("[]"))
+            client().updateResource(
+                DB,
+                DbType.JSON,
+                RES,
+                nodeId = 2L,
+                data = "1",
+                insert = InsertPosition.AS_FIRST_CHILD,
+                ifMatch = null,
+                options = UpdateOptions(),
+                accessToken = null,
+            )
+            val update = nextRequest()
+            assertThat(update.headers[IF_MATCH]).isNull()
+            assertThat(update.headers["Authorization"]).isNull()
+
+            server.enqueue(MockResponse.Builder().code(204).build())
+            client().deleteResource(DB, DbType.JSON, RES, nodeId = null, ifMatch = null, accessToken = null)
+            val delete = nextRequest()
+            assertThat(delete.headers[IF_MATCH]).isNull()
+            assertThat(delete.url.querySize).isEqualTo(0)
+        }
+
+        @Test
+        @DisplayName("KC-SRV-04: a query plan decodes every stage name the server can report")
+        fun planStages() {
+            PlanStage.entries.forEach { stage ->
+                server.enqueue(json("""{"results":{"rest":[1]},"plan":{"stage":"${stage.wireValue}"}}"""))
+                sirix().queryWithPlan("1", planStage = stage)
+                assertThat(nextRequest().queryBody().get("planStage").asText()).isEqualTo(stage.wireValue)
+            }
+        }
+    }
+
+    @Nested
+    @DisplayName("JSONiq store operations")
+    inner class StoreOperations {
+        @Test
+        @DisplayName("KC-STO-03: every store operation reaches the endpoint it belongs to")
+        fun endpoints() {
+            server.enqueue(MockResponse.Builder().code(200).build())
+            assertThat(store().exists()).isTrue()
+            val head = nextRequest()
+            assertThat(head.method).isEqualTo("HEAD")
+            assertThat(head.url.encodedPath).isEqualTo("/$DB/$RES")
+
+            server.enqueue(json("""{"rest":[]}"""))
+            store().create("""[]""", hashType = HashType.ROLLING)
+            val create = nextRequest()
+            assertThat(create.method).isEqualTo("PUT")
+            assertThat(create.url.queryParameter("hashType")).isEqualTo("ROLLING")
+
+            server.enqueue(json(HISTORY_BODY))
+            assertThat(store().resourceHistory()).hasSize(2)
+            assertThat(nextRequest().url.encodedPath).isEqualTo("/$DB/$RES/history")
+
+            server.enqueue(json("""{"a":1}"""))
+            assertThat(store().findByKey(4L)).isEqualTo("""{"a":1}""")
+            val read = nextRequest()
+            assertThat(read.method).isEqualTo("GET")
+            assertThat(read.url.queryParameter("nodeId")).isEqualTo("4")
+        }
+
+        @Test
+        @DisplayName("KC-STO-03: an insert, update or delete is an updating query on POST /")
+        fun updatingQueries() {
+            fun queryOf(block: (JsonStore) -> Unit): String {
+                server.enqueue(json("""{"rest":[]}"""))
+                block(store())
+                val request = nextRequest()
+                assertThat(request.method).isEqualTo("POST")
+                assertThat(request.url.encodedPath).isEqualTo("/")
+                return request.queryText()
+            }
+
+            assertThat(queryOf { it.insertOne("""{"a":1}""") })
+                .contains("""append json jn:parse('{"a":1}') into""")
+            assertThat(queryOf { it.insertMany(listOf("""{"a":1}""", """{"a":2}""")) })
+                .contains("for \$i in jn:parse('[{\"a\":1}, {\"a\":2}]') return append json \$i into \$doc")
+            assertThat(queryOf { it.deleteRecords("""{"a":1}""") })
+                .contains("order by \$i descending return delete json")
+        }
+
+        @Test
+        @DisplayName("KC-STO-03: upsert selects a different JSONiq function from a plain update")
+        fun upsertSelectsItsOwnFunction() {
+            // The declaration and the call have to be asserted separately: the
+            // function body names itself, so matching the name alone passes
+            // even when the call site has lost it.
+            server.enqueue(json("""{"rest":[]}"""))
+            store().updateByKey(4L, """{"a":1}""", upsert = true)
+            val upsert = nextRequest().queryText()
+            assertThat(upsert).contains("declare %updating function local:upsert-fields(")
+            assertThat(upsert).contains("return local:upsert-fields(")
+            assertThat(upsert).doesNotContain("local:update-fields(")
+
+            server.enqueue(json("""{"rest":[]}"""))
+            store().updateByKey(4L, """{"a":1}""", upsert = false)
+            val update = nextRequest().queryText()
+            assertThat(update).contains("declare %updating function local:update-fields(")
+            assertThat(update).contains("return local:update-fields(")
+            assertThat(update).doesNotContain("local:upsert-fields(")
+
+            server.enqueue(json("""{"rest":[]}"""))
+            store().updateMany("""{"b":2}""", """{"a":1}""", upsert = false)
+            val many = nextRequest().queryText()
+            assertThat(many).contains("declare %updating function local:update-fields(")
+            assertThat(many).contains("return local:update-fields(")
+        }
+
+        @Test
+        @DisplayName("KC-STO-03: a record query decodes the rest envelope, and no body is an empty result")
+        fun recordQueriesDecode() {
+            server.enqueue(json("""{"rest":[{"a":1},{"a":2}]}"""))
+            assertThat(store().findMany("""{"a":1}""").map { it.get("a").asInt() }).isEqualTo(listOf(1, 2))
+            assertThat(nextRequest().url.queryParameter("query")!!).contains("local:q(")
+
+            server.enqueue(MockResponse.Builder().code(200).build())
+            assertThat(store().findMany("""{"a":1}""")).isEmpty()
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-STO-03: a revision query decodes revision coordinates, and an absent envelope is empty")
+        fun revisionQueriesDecode() {
+            server.enqueue(json("""{"rest":[{"revisionNumber":1,"revisionTimestamp":"$TIMESTAMP"}]}"""))
+            val embedded = store().historyEmbed(4L)
+            assertThat(embedded).hasSize(1)
+            assertThat(embedded[0].revisionNumber).isEqualTo(1)
+            assertThat(embedded[0].revisionTimestamp).isEqualTo(Instant.parse(TIMESTAMP))
+            assertThat(nextRequest().url.queryParameter("query")!!).contains("jn:all-times(")
+
+            // A body without the envelope is not a failure: an updating query
+            // and an empty sequence both answer one.
+            server.enqueue(json("""{}"""))
+            assertThat(store().historyRevision(4L)).isEmpty()
+            nextRequest()
+
+            server.enqueue(MockResponse.Builder().code(200).build())
+            assertThat(store().historySubtreeRevision(4L)).isEmpty()
+            nextRequest()
+
+            // And the non-empty case, or "returns nothing" would look correct.
+            server.enqueue(json("""{"rest":[{"revisionNumber":3,"revisionTimestamp":"$TIMESTAMP"}]}"""))
+            val coordinates = store().historySubtreeRevision(4L)
+            assertThat(coordinates).hasSize(1)
+            assertThat(coordinates[0].revisionNumber).isEqualTo(3)
+            // It projects revision coordinates rather than the node itself,
+            // which is what makes one type serve both history shapes.
+            assertThat(nextRequest().url.queryParameter("query")!!)
+                .contains("""{"revisionNumber": sdb:revision(""")
+        }
+
+        @Test
+        @DisplayName("KC-STO-01: a field name list is escaped as a JSONiq literal, not interpolated raw")
+        fun fieldListIsEscaped() {
+            server.enqueue(json("""{"rest":[]}"""))
+            store().deleteFields("""{"a":1}""", listOf("it's", "b"))
+
+            assertThat(nextRequest().queryText()).contains("""jn:parse('["it''s","b"]')""")
+        }
+
+        @Test
+        @DisplayName("KC-RES-12: a store addresses a nested root when it is given one")
+        fun nestedRoot() {
+            server.enqueue(json("""{"rest":[]}"""))
+            store(root = ".records").insertOne("""{"a":1}""")
+
+            assertThat(nextRequest().queryText()).contains("jn:doc('$DB','$RES').records")
+        }
+    }
+
+    @Nested
     @DisplayName("JSONiq store helpers")
     inner class Store {
         @Test
@@ -1362,7 +1943,9 @@ class WireContractTest {
 
     private fun RecordedRequest.bodyAsString(): String = body?.utf8() ?: ""
 
-    private fun RecordedRequest.queryText(): String = MAPPER.readTree(bodyAsString()).get("query").asText()
+    private fun RecordedRequest.queryText(): String = queryBody().get("query").asText()
+
+    private fun RecordedRequest.queryBody(): JsonNode = MAPPER.readTree(bodyAsString())
 
     private companion object {
         const val USER = "admin"
@@ -1403,6 +1986,9 @@ class WireContractTest {
         const val TOKEN_EXPIRED_NO_REFRESH =
             """{"access_token":"expiring-token","token_type":"Bearer","expires_in":0}"""
 
+        const val TIMESTAMP = "2024-01-10T08:00:00Z"
+        const val IF_MATCH = "If-Match"
+
         const val HISTORY_BODY =
             """{"history":[""" +
                 """{"revision":2,"revisionTimestamp":"2024-01-10T08:00:00.000000Z","author":"admin","commitMessage":"fix prices"},""" +
@@ -1415,9 +2001,10 @@ class WireContractTest {
 
         const val DIFF_BODY_ALL_KINDS =
             """{"database":"mydb","resource":"myresource","old-revision":1,"new-revision":2,"diffs":[""" +
-                """{"delete":{"nodeKey":5,"depth":2}},""" +
-                """{"update":{"nodeKey":6,"type":"string","value":"new"}},""" +
-                """{"replace":{"oldNodeKey":7,"newNodeKey":11,"type":"jsonFragment"}}]}"""
+                """{"delete":{"nodeKey":5,"deweyID":"1.3.5","depth":2}},""" +
+                """{"update":{"nodeKey":6,"deweyID":"1.3.7","depth":3,"name":"title","type":"string","value":"new"}},""" +
+                """{"replace":{"oldNodeKey":7,"newNodeKey":11,"deweyID":"1.3.9","depth":4,""" +
+                """"type":"jsonFragment","data":"[1,2]"}}]}"""
 
         const val PATH_SUMMARY_BODY =
             """{"pathSummary":[{"nodeKey":1,"path":"/[]","references":1,"level":1},""" +

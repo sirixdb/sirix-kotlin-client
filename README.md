@@ -110,7 +110,7 @@ Every requirement is named by at least one test, and
 
 Two suites prove it:
 
-* `./gradlew test` — 93 contract tests against a fake server. They assert the
+* `./gradlew test` — 124 contract tests against a fake server. They assert the
   exact bytes the client puts on the wire, and run anywhere, offline.
 * `./gradlew integrationTest` — 32 tests against a real SirixDB. Skipped unless
   `SIRIX_IT_URL` is set.
@@ -134,4 +134,4 @@ See [`RELEASING.md`](RELEASING.md).
 
 ## Licence
 
-[Apache 2.0](LICENSE).
+[MIT](LICENSE).

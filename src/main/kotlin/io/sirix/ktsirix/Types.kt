@@ -243,9 +243,13 @@ public data class MetadataNode(
             }
         }
 
-        return if (children.all { it.key != null }) {
+        // Pairing the keys up front decides the container and carries the keys
+        // into the object branch, so that branch never has to assert again
+        // that they are there.
+        val named = children.mapNotNull { child -> child.key?.let { it to child } }
+        return if (named.size == children.size) {
             DefaultObjectMapper.instance.createObjectNode().apply {
-                children.forEach { set<JsonNode>(requireNotNull(it.key), it.toDocument()) }
+                named.forEach { (key, child) -> set<JsonNode>(key, child.toDocument()) }
             }
         } else {
             DefaultObjectMapper.instance.createArrayNode().apply {

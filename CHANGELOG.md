@@ -9,6 +9,10 @@ from.
 
 ### Added
 
+* A contract specification with stable requirement IDs (`docs/CONTRACT.md`),
+  124 contract tests naming them, and `RequirementCoverageTest`, which fails
+  the build if a requirement has no test or a test names one that does not
+  exist.
 * `src/integrationTest`: the contract suite against a real SirixDB, run by CI
   against the server image the contract was measured against and, as an
   advisory drift watch, against `sirixdb/sirix:latest`.
