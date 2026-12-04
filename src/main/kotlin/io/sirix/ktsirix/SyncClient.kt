@@ -1,244 +1,534 @@
 package io.sirix.ktsirix
 
+import com.fasterxml.jackson.core.JacksonException
 import com.fasterxml.jackson.core.type.TypeReference
 import io.sirix.ktsirix.util.DefaultObjectMapper
-import okhttp3.*
+import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 
-private const val TOKEN_ENDPOINT = "token"
-
-private const val JSON_MEDIA_TYPE = "application/json; charset=utf-8"
-
-private const val AUTHORIZATION = "Authorization"
-
-private const val BEARER = "Bearer"
-
-class SyncClient(
-    private val host: String,
-    private val httpClient: OkHttpClient = OkHttpClient()
+/**
+ * The blocking [ApiClient], built on OkHttp.
+ *
+ * It owns the wire details the contract suite pins down: which HTTP method and
+ * path an operation uses, which query parameter names carry its arguments,
+ * which headers it needs, and how a failure is turned into an exception.
+ *
+ * @param host base URL of the server, e.g. `http://localhost:9443`.
+ * @param httpClient the OkHttp client to use; supply your own to configure
+ *   timeouts, TLS, proxies or interceptors.
+ */
+public class SyncClient(
+    host: String,
+    private val httpClient: OkHttpClient = OkHttpClient(),
 ) : ApiClient {
+    private val base: HttpUrl = normalize(host)
+    private val mapper = DefaultObjectMapper.instance
 
-    override fun <T> authenticate(username: String, password: String, tClass: TypeReference<T>): T {
-        return executeAuthentication(
-            mapOf(
-                "username" to username,
-                "password" to password,
-                "grant_type" to "password"
-            ),
-            tClass
-        )
+    // ------------------------------------------------------------- auth ---
+
+    override fun authenticate(
+        username: String,
+        password: String,
+    ): TokenResponse =
+        // `grant_type` is not part of the documented TokenRequest: the server
+        // builds the OAuth2 credentials from the configured flow itself.
+        postToken(mapOf("username" to username, "password" to password))
+
+    override fun refreshToken(refreshToken: String): TokenResponse = postToken(mapOf("refresh_token" to refreshToken))
+
+    private fun postToken(body: Map<String, String>): TokenResponse {
+        val request =
+            Request
+                .Builder()
+                .url(base.newBuilder().addPathSegment(TOKEN_ENDPOINT).build())
+                .post(jsonBody(body))
+                .header(ACCEPT, JSON_MEDIA_TYPE)
+                .build()
+        return decode(execute(request, "authentication"), "authentication", jacksonType())
     }
 
-    override fun <T> refreshToken(refreshToken: String, tClass: TypeReference<T>): T {
-        return executeAuthentication(
-            mapOf(
-                "refresh_token" to refreshToken
-            ),
-            tClass
-        )
+    override fun logout(principal: Map<String, Any?>) {
+        val request =
+            Request
+                .Builder()
+                .url(base.newBuilder().addPathSegment(LOGOUT_ENDPOINT).build())
+                .post(jsonBody(principal))
+                .build()
+        execute(request, "logout")
     }
 
-    override fun <T> getGlobalInfo(resources: Boolean, accessToken: String, tClass: TypeReference<T>): T {
-        val urlBuilder = "$host/".toHttpUrl()
-            .newBuilder()
-        if (resources) {
-            urlBuilder.addQueryParameter("withResources", "true")
+    // ---------------------------------------------------- observability ---
+
+    override fun health(): String = requireBody(get(base.newBuilder().addPathSegment("health").build(), null), "health check")
+
+    override fun metrics(): String = requireBody(get(base.newBuilder().addPathSegment("metrics").build(), null), "metrics read")
+
+    override fun openApiSpecification(): String =
+        requireBody(get(base.newBuilder().addPathSegment("openapi.yaml").build(), null), "specification read")
+
+    // ----------------------------------------------------------- server ---
+
+    override fun listDatabases(
+        withResources: Boolean,
+        accessToken: String?,
+    ): List<DatabaseInfo> {
+        val url =
+            base
+                .newBuilder()
+                .apply { if (withResources) addQueryParameter("withResources", "true") }
+                .build()
+        val body = get(url, accessToken, accept = JSON_MEDIA_TYPE)
+        return decode<DatabaseList>(body, "database listing", jacksonType()).databases
+    }
+
+    override fun executeQuery(
+        request: QueryRequest,
+        accessToken: String?,
+    ): String? {
+        val httpRequest =
+            Request
+                .Builder()
+                .url(base)
+                .post(jsonBody(request))
+                .header(ACCEPT, JSON_MEDIA_TYPE)
+                .authorize(accessToken)
+                .build()
+        return execute(httpRequest, "query")
+    }
+
+    override fun deleteAllDatabases(accessToken: String?) {
+        val request =
+            Request
+                .Builder()
+                .url(base)
+                .delete()
+                .authorize(accessToken)
+                .build()
+        execute(request, "deletion of all databases")
+    }
+
+    // --------------------------------------------------------- database ---
+
+    override fun createDatabase(
+        name: String,
+        type: DbType,
+        accessToken: String?,
+    ) {
+        // The body is ignored by the server but must exist: OkHttp refuses a
+        // PUT without one, which is why `method("PUT", null)` never reached the
+        // network at all.
+        val request =
+            Request
+                .Builder()
+                .url(databaseUrl(name))
+                .put(EMPTY_BODY.toRequestBody(type.mediaType.toMediaType()))
+                .authorize(accessToken)
+                .build()
+        execute(request, "creation of database '$name'")
+    }
+
+    override fun listResources(
+        name: String,
+        accessToken: String?,
+    ): List<String> {
+        val body = get(databaseUrl(name), accessToken, accept = JSON_MEDIA_TYPE)
+        return decode<ResourceList>(body, "resource listing of '$name'", jacksonType()).resources
+    }
+
+    override fun deleteDatabase(
+        name: String,
+        accessToken: String?,
+    ) {
+        val request =
+            Request
+                .Builder()
+                .url(databaseUrl(name))
+                .delete()
+                .authorize(accessToken)
+                .build()
+        execute(request, "deletion of database '$name'")
+    }
+
+    override fun createResources(
+        dbName: String,
+        dbType: DbType,
+        parts: Map<String, String>,
+        options: CreateOptions,
+        accessToken: String?,
+    ) {
+        require(parts.isNotEmpty()) { "At least one resource is required" }
+        val multipart =
+            MultipartBody
+                .Builder()
+                .setType(MultipartBody.FORM)
+                .apply {
+                    parts.forEach { (name, content) ->
+                        addFormDataPart(name, name, content.toRequestBody(dbType.mediaType.toMediaType()))
+                    }
+                }.build()
+        val request =
+            Request
+                .Builder()
+                .url(databaseUrl(dbName).withParameters(options.toQueryParameters()))
+                .post(multipart)
+                .authorize(accessToken)
+                .build()
+        execute(request, "bulk creation of resources in '$dbName'")
+    }
+
+    // --------------------------------------------------------- resource ---
+
+    override fun createResource(
+        dbName: String,
+        dbType: DbType,
+        resourceName: String,
+        data: String,
+        options: CreateOptions,
+        accessToken: String?,
+    ): String? {
+        val request =
+            Request
+                .Builder()
+                .url(resourceUrl(dbName, resourceName).withParameters(options.toQueryParameters()))
+                .put(data.toRequestBody(dbType.mediaType.toMediaType()))
+                .authorize(accessToken)
+                .build()
+        return execute(request, "creation of resource '$dbName/$resourceName'")
+    }
+
+    override fun resourceExists(
+        dbName: String,
+        dbType: DbType,
+        resourceName: String,
+        accessToken: String?,
+    ): Boolean {
+        val request = headRequest(dbName, dbType, resourceName, nodeId = null, revision = null, accessToken = accessToken)
+        return httpClient.newCall(request).execute().use { it.isSuccessful }
+    }
+
+    override fun nodeHash(
+        dbName: String,
+        dbType: DbType,
+        resourceName: String,
+        nodeId: Long?,
+        revision: Revision?,
+        accessToken: String?,
+    ): Long? {
+        val request = headRequest(dbName, dbType, resourceName, nodeId, revision, accessToken)
+        return httpClient.newCall(request).execute().use { response ->
+            failIfUnsuccessful(response, "hash read of '$dbName/$resourceName'")
+            // A resource stored with hashType=NONE serves no ETag. That is "no
+            // hash", which is not the same as "not found" (404) and must not be
+            // reported as one.
+            response
+                .header(ETAG)
+                ?.trim()
+                ?.removeSurrounding("\"")
+                ?.takeIf { it.isNotEmpty() }
+                ?.toLongOrNull()
         }
-
-        val request = Request.Builder()
-            .url(urlBuilder.build())
-            .withAuthorization(accessToken)
-            .build()
-        return executeRequestWithResponse(request, tClass, "read global info")
     }
 
-    override fun createDatabase(name: String, type: DbType, accessToken: String) {
-        val request = Request.Builder()
-            .url("$host/$name")
-            .method("PUT", null)
-            .header("Content-Type", type.value)
-            .withAuthorization(accessToken)
-            .build()
-        executeRequest(request, "database creation")
-    }
-
-    override fun <T> getDatabaseInfo(name: String, accessToken: String, tClass: TypeReference<T>): T {
-        val request = Request.Builder()
-            .url("$host/$name")
-            .header("Accept", JSON_MEDIA_TYPE)
-            .withAuthorization(accessToken)
-            .build()
-        return executeRequestWithResponse(request, tClass, "read database info")
-    }
-
-    override fun deleteDatabase(name: String, accessToken: String) {
-        val request = Request.Builder()
-            .url("$host/$name")
-            .delete()
-            .withAuthorization(accessToken)
-            .build()
-        executeRequest(request, "database deletion")
-    }
-
-    override fun deleteAll(accessToken: String) {
-        val request = Request.Builder()
-            .url("$host/")
-            .delete()
-            .withAuthorization(accessToken)
-            .build()
-        executeRequest(request, "complete deletion")
-    }
-
-    override fun executeTextQuery(query: String, accessToken: String): String? = executeQuery(mapOf("query" to query), accessToken)
-
-    override fun <T> executeQuery(query: T, accessToken: String): String? {
-        val request = Request.Builder()
-            .url("$host/")
-            .post(query.toRequestBody(JSON_MEDIA_TYPE))
-            .withAuthorization(accessToken)
-            .build()
-        return executeRequest(request, "query")
-    }
-
-    override fun resourceExists(dbName: String, dbType: DbType, resourceName: String, accessToken: String): Boolean {
-        val request = Request.Builder()
-            .url("$host/$dbName/$resourceName")
-            .head()
-            .withAuthorization(accessToken)
-            .header("Accept", dbType.value)
-            .build()
-        return httpClient.newCall(request).execute().use(Response::isSuccessful)
-    }
-
-    override fun <T> readResource(dbName: String, dbType: DbType, resourceName: String, params: Map<String, String>, accessToken: String, tClass: TypeReference<T>): T =
-        executeRequestWithResponse(readResourceRequest(dbName, dbType, resourceName, params, accessToken), tClass, "read resource")
-
-    override fun readResourceAsString(dbName: String, dbType: DbType, resourceName: String, params: Map<String, String>, accessToken: String): String? =
-        executeRequest(readResourceRequest(dbName, dbType, resourceName, params, accessToken), "read resource")
-
-    private fun readResourceRequest(dbName: String, dbType: DbType, resourceName: String, params: Map<String, String>, accessToken: String): Request {
-        val urlBuilder = "$host/$dbName/$resourceName".toHttpUrl()
-            .newBuilder()
-        params.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
-
-        return Request.Builder()
-            .url(urlBuilder.build())
-            .header("Accept", dbType.value)
-            .withAuthorization(accessToken)
-            .build()
-    }
-
-    override fun createResource(dbName: String, dbType: DbType, resourceName: String, data: String, accessToken: String, hashType: String): String? {
-        val request = Request.Builder()
-            .url("$host/$dbName/$resourceName?hashType=$hashType")
-            .put(data.toRequestBody(dbType.value.toMediaType()))
-            .withAuthorization(accessToken)
-            .build()
-        return executeRequest(request, "create resource")
-    }
-
-    // TODO: add xml deserializer
-    override fun <T> history(dbName: String, dbType: DbType, storeName: String, accessToken: String, tClass: TypeReference<T>): T {
-        val request = Request.Builder()
-            .url("$host/$dbName/$storeName/history")
-            .header("Accept", dbType.value)
-            .withAuthorization(accessToken)
-            .build()
-        return executeRequestWithResponse(request, tClass, "fetch history")
-    }
-
-    override fun <T> diff(dbName: String, resourceName: String, params: Map<String, String>, accessToken: String, tClass: TypeReference<T>): T {
-        val urlBuilder = "$host/$dbName/$resourceName/diff".toHttpUrl()
-            .newBuilder()
-        params.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
-        val request = Request.Builder()
-            .url(urlBuilder.build())
-            .withAuthorization(accessToken)
-            .build()
-        return executeRequestWithResponse(request, tClass, "fetch diff")
-    }
-
-    override fun deleteResource(dbName: String, dbType: DbType, resourceName: String, nodeId: Int?, etag: String?, accessToken: String) {
-        val urlBuilder = "$host/$resourceName".toHttpUrl()
-            .newBuilder()
-        nodeId?.let { urlBuilder.addQueryParameter("nodeId", it.toString()) }
-
-        val headersBuilder: Headers.Builder = Headers.Builder()
-            .withAuthorization(accessToken)
-            .add("Content-Type", dbType.value)
-
-        val nodeEtag = etag ?: nodeId?.let {
-            getEtag(dbName, dbType, resourceName, it, accessToken)
-        }
-        nodeEtag?.let {
-            headersBuilder.add("ETag", it)
-        }
-
-        val request = Request.Builder()
-            .url(urlBuilder.build())
-            .delete()
-            .headers(headersBuilder.build())
-            .build()
-        executeRequest(request, "delete resource")
-    }
-
-    override fun getEtag(dbName: String, dbType: DbType, resourceName: String, nodeId: Int, accessToken: String): String? {
-        val request = Request.Builder()
-            .url("$host/$resourceName?nodeId=$nodeId")
-            .head()
-            .withAuthorization(accessToken)
-            .header("Accept", dbType.value)
-            .build()
-        return httpClient.newCall(request).execute().use {
-            it.header("etag")
-        }
-    }
-
-    override fun update(dbName: String, dbType: DbType, resourceName: String, nodeId: Int, data: String, insert: Insert, etag: String?, accessToken: String): String? {
-        val headersBuilder: Headers.Builder = Headers.Builder()
-            .withAuthorization(accessToken)
-            .add("Content-Type", dbType.value)
-        (etag ?: getEtag(dbName, dbType, resourceName, nodeId, accessToken))?.let {
-            headersBuilder.add("ETag", it)
-        }
-
-        val request = Request.Builder()
-            .url("$host/$resourceName?nodeId=$nodeId&insert=${insert.value}")
-            .post(data.toRequestBody(dbType.value))
-            .headers(headersBuilder.build())
-            .build()
-        return executeRequest(request, "update resource")
-    }
-
-    private fun <T> executeAuthentication(requestBodyMap: Map<String, String>, tClass: TypeReference<T>): T {
-        val request = Request.Builder()
-            .url("$host/$TOKEN_ENDPOINT")
-            .post(requestBodyMap.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-        //TODO: change authentication exception for unauthorized
-        return executeRequestWithResponse(request, tClass, "authentication")
-    }
-
-    private fun <T> executeRequestWithResponse(request: Request, tClass: TypeReference<T>, operationName: String): T {
-        return executeRequest(request, operationName)?.let {
-            DefaultObjectMapper.readValue(it, tClass)
-        } ?: throw SirixHttpClientException("The Sirix $operationName failed because the response body was not valid")
-    }
-
-    private fun executeRequest(request: Request, operationName: String): String? {
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw SirixHttpClientException("The Sirix $operationName failed with status code: ${response.code} and body: ${response.body?.string()}")
+    private fun headRequest(
+        dbName: String,
+        dbType: DbType,
+        resourceName: String,
+        nodeId: Long?,
+        revision: Revision?,
+        accessToken: String?,
+    ): Request {
+        val parameters =
+            buildMap {
+                nodeId?.let { put("nodeId", it.toString()) }
+                revision?.revisionNumber?.let { put("revision", it.toString()) }
+                revision?.revisionTimestamp?.let { put("revision-timestamp", it.toString()) }
             }
-            return response.body?.use(ResponseBody::string)
+        return Request
+            .Builder()
+            .url(resourceUrl(dbName, resourceName).withParameters(parameters))
+            .head()
+            // The HEAD routes are registered per `produces(…)`, so a request
+            // without an Accept header matches no route.
+            .header(ACCEPT, dbType.mediaType)
+            .authorize(accessToken)
+            .build()
+    }
+
+    override fun readResource(
+        dbName: String,
+        dbType: DbType,
+        resourceName: String,
+        options: ReadOptions,
+        accessToken: String?,
+    ): String? {
+        val request =
+            Request
+                .Builder()
+                .url(resourceUrl(dbName, resourceName).withParameters(options.toQueryParameters()))
+                .header(ACCEPT, dbType.mediaType)
+                .authorize(accessToken)
+                .build()
+        return execute(request, "read of '$dbName/$resourceName'")
+    }
+
+    override fun updateResource(
+        dbName: String,
+        dbType: DbType,
+        resourceName: String,
+        nodeId: Long?,
+        data: String,
+        insert: InsertPosition?,
+        ifMatch: Long?,
+        options: UpdateOptions,
+        accessToken: String?,
+    ): String? {
+        val parameters =
+            buildMap {
+                nodeId?.let { put("nodeId", it.toString()) }
+                insert?.let { put("insert", it.wireValue) }
+                putAll(options.toQueryParameters())
+            }
+        val headers =
+            Headers
+                .Builder()
+                .add(CONTENT_TYPE, dbType.mediaType)
+                .apply {
+                    // "If-Match" is the standard precondition header; a request
+                    // "ETag" header is only accepted as a legacy form.
+                    ifMatch?.let { add(IF_MATCH, it.toString()) }
+                    accessToken?.let { add(AUTHORIZATION, "$BEARER $it") }
+                }.build()
+        val request =
+            Request
+                .Builder()
+                .url(resourceUrl(dbName, resourceName).withParameters(parameters))
+                .post(data.toRequestBody(dbType.mediaType.toMediaType()))
+                .headers(headers)
+                .build()
+        return execute(request, "update of '$dbName/$resourceName'")
+    }
+
+    override fun deleteResource(
+        dbName: String,
+        dbType: DbType,
+        resourceName: String,
+        nodeId: Long?,
+        ifMatch: Long?,
+        accessToken: String?,
+    ) {
+        val parameters = nodeId?.let { mapOf("nodeId" to it.toString()) } ?: emptyMap()
+        val headers =
+            Headers
+                .Builder()
+                .add(CONTENT_TYPE, dbType.mediaType)
+                .apply {
+                    ifMatch?.let { add(IF_MATCH, it.toString()) }
+                    accessToken?.let { add(AUTHORIZATION, "$BEARER $it") }
+                }.build()
+        val request =
+            Request
+                .Builder()
+                .url(resourceUrl(dbName, resourceName).withParameters(parameters))
+                .delete()
+                .headers(headers)
+                .build()
+        execute(request, "deletion of '$dbName/$resourceName'")
+    }
+
+    // ------------------------------------------------------- versioning ---
+
+    override fun history(
+        dbName: String,
+        resourceName: String,
+        options: HistoryOptions,
+        accessToken: String?,
+    ): List<Commit> {
+        val body = getJsonSubroute(dbName, resourceName, "history", options.toQueryParameters(), accessToken)
+        return decode<History>(body, "history of '$dbName/$resourceName'", jacksonType()).history
+    }
+
+    override fun diff(
+        dbName: String,
+        resourceName: String,
+        firstRevision: Int,
+        secondRevision: Int,
+        options: DiffOptions,
+        accessToken: String?,
+    ): Diff {
+        require(firstRevision >= 1) { "first-revision must be at least 1, was $firstRevision" }
+        require(secondRevision > firstRevision) {
+            "second-revision must be greater than first-revision, was $secondRevision after $firstRevision"
+        }
+        val parameters =
+            buildMap {
+                put("first-revision", firstRevision.toString())
+                put("second-revision", secondRevision.toString())
+                putAll(options.toQueryParameters())
+            }
+        val body = getJsonSubroute(dbName, resourceName, "diff", parameters, accessToken)
+        return decode(body, "diff of '$dbName/$resourceName'", jacksonType())
+    }
+
+    override fun pathSummary(
+        dbName: String,
+        resourceName: String,
+        revision: Int?,
+        accessToken: String?,
+    ): List<PathSummaryEntry> {
+        val parameters = revision?.let { mapOf("revision" to it.toString()) } ?: emptyMap()
+        val body = getJsonSubroute(dbName, resourceName, "pathSummary", parameters, accessToken)
+        return decode<PathSummary>(body, "path summary of '$dbName/$resourceName'", jacksonType()).pathSummary
+    }
+
+    /**
+     * The `history`, `diff` and `pathSummary` routes are registered with
+     * `produces("application/json")` only, so they are requested with that
+     * `Accept` header whatever the database type — an XML `Accept` matches no
+     * route and answers 404.
+     */
+    private fun getJsonSubroute(
+        dbName: String,
+        resourceName: String,
+        subroute: String,
+        parameters: Map<String, String>,
+        accessToken: String?,
+    ): String? {
+        val url =
+            resourceUrl(dbName, resourceName)
+                .newBuilder()
+                .addPathSegment(subroute)
+                .build()
+                .withParameters(parameters)
+        return get(url, accessToken, accept = JSON_MEDIA_TYPE)
+    }
+
+    // ----------------------------------------------------------- plumbing ---
+
+    private fun databaseUrl(name: String): HttpUrl = base.newBuilder().addPathSegment(name).build()
+
+    private fun resourceUrl(
+        dbName: String,
+        resourceName: String,
+    ): HttpUrl =
+        base
+            .newBuilder()
+            .addPathSegment(dbName)
+            .addPathSegment(resourceName)
+            .build()
+
+    private fun HttpUrl.withParameters(parameters: Map<String, String>): HttpUrl =
+        if (parameters.isEmpty()) {
+            this
+        } else {
+            newBuilder().apply { parameters.forEach { (key, value) -> addQueryParameter(key, value) } }.build()
+        }
+
+    private fun get(
+        url: HttpUrl,
+        accessToken: String?,
+        accept: String? = null,
+    ): String? {
+        val request =
+            Request
+                .Builder()
+                .url(url)
+                .apply { accept?.let { header(ACCEPT, it) } }
+                .authorize(accessToken)
+                .build()
+        return execute(request, "read of ${url.encodedPath}")
+    }
+
+    private fun Request.Builder.authorize(accessToken: String?): Request.Builder =
+        apply { accessToken?.let { header(AUTHORIZATION, "$BEARER $it") } }
+
+    private fun jsonBody(value: Any): RequestBody = mapper.writeValueAsString(value).toRequestBody(JSON_CONTENT_TYPE)
+
+    private fun execute(
+        request: Request,
+        operation: String,
+    ): String? =
+        httpClient.newCall(request).execute().use { response ->
+            val body = response.body.string()
+            failIfUnsuccessful(response, operation, body)
+            body.takeIf { it.isNotEmpty() }
+        }
+
+    private fun failIfUnsuccessful(
+        response: Response,
+        operation: String,
+        body: String? = null,
+    ) {
+        if (response.isSuccessful) {
+            return
+        }
+        throw SirixHttpClientException.of(operation, response.code, body, serverMessage(body))
+    }
+
+    /** Reads the `message` out of the `{"statusCode","message"}` envelope, when there is one. */
+    private fun serverMessage(body: String?): String? {
+        if (body.isNullOrBlank()) {
+            return null
+        }
+        return try {
+            mapper
+                .readTree(body)
+                ?.get("message")
+                ?.takeIf { it.isTextual }
+                ?.asText()
+        } catch (_: JacksonException) {
+            null
         }
     }
 
-    private fun <T> T.toRequestBody(mediaType: String) = DefaultObjectMapper.writeValueAsString(this).toRequestBody(mediaType.toMediaType())
+    private fun requireBody(
+        body: String?,
+        operation: String,
+    ): String = body ?: throw SirixResponseDecodingException("The SirixDB $operation returned an empty body", null, null)
 
-    private fun Request.Builder.withAuthorization(accessToken: String): Request.Builder = this.header(AUTHORIZATION, "$BEARER $accessToken")
+    private fun <T> decode(
+        body: String?,
+        operation: String,
+        type: TypeReference<T>,
+    ): T {
+        val payload = requireBody(body, operation)
+        return try {
+            mapper.readValue(payload, type)
+        } catch (e: JacksonException) {
+            throw SirixResponseDecodingException("The SirixDB $operation returned an unexpected response shape", payload, e)
+        }
+    }
 
-    private fun Headers.Builder.withAuthorization(accessToken: String): Headers.Builder = this.add(AUTHORIZATION, "$BEARER $accessToken")
+    private inline fun <reified T> jacksonType(): TypeReference<T> = object : TypeReference<T>() {}
+
+    private companion object {
+        const val TOKEN_ENDPOINT = "token"
+        const val LOGOUT_ENDPOINT = "logout"
+        const val JSON_MEDIA_TYPE = "application/json"
+        const val AUTHORIZATION = "Authorization"
+        const val ACCEPT = "Accept"
+        const val CONTENT_TYPE = "Content-Type"
+        const val IF_MATCH = "If-Match"
+        const val ETAG = "ETag"
+        const val BEARER = "Bearer"
+        const val EMPTY_BODY = ""
+        val JSON_CONTENT_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        /**
+         * Accepts a host with or without a trailing slash, so `base` can always
+         * append path segments without producing `//` or dropping one.
+         */
+        fun normalize(host: String): HttpUrl {
+            val trimmed = host.trim().removeSuffix("/")
+            require(trimmed.isNotEmpty()) { "The SirixDB host must not be empty" }
+            return "$trimmed/".toHttpUrl()
+        }
+    }
 }

@@ -23,9 +23,31 @@ java {
 }
 
 kotlin {
+    // A published library: every public declaration states its visibility and
+    // return type, and no warning is allowed to accumulate unread.
+    explicitApi()
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21
+        allWarningsAsErrors = true
     }
+}
+
+
+// Integration tests talk to a real SirixDB server. They are a separate source
+// set so `test` stays hermetic and offline: `check` runs the contract tests
+// only, and `integrationTest` runs when SIRIX_IT_URL points at a server.
+sourceSets {
+    integrationTest {
+        kotlin.srcDir 'src/integrationTest/kotlin'
+        resources.srcDir 'src/integrationTest/resources'
+        compileClasspath += sourceSets.main.output + sourceSets.test.output
+        runtimeClasspath += sourceSets.main.output + sourceSets.test.output
+    }
+}
+
+configurations {
+    integrationTestImplementation.extendsFrom testImplementation
+    integrationTestRuntimeOnly.extendsFrom testRuntimeOnly
 }
 
 dependencies {
@@ -43,24 +65,9 @@ dependencies {
     testRuntimeOnly libs.junit.platform.launcher
     testRuntimeOnly libs.logback.classic
 
+    integrationTestImplementation libs.slf4j.api
+
     pitest libs.pitest.junit5
-}
-
-// Integration tests talk to a real SirixDB server. They are a separate source
-// set so `test` stays hermetic and offline: `check` runs the contract tests
-// only, and `integrationTest` runs when SIRIX_IT_URL points at a server.
-sourceSets {
-    integrationTest {
-        kotlin.srcDir 'src/integrationTest/kotlin'
-        resources.srcDir 'src/integrationTest/resources'
-        compileClasspath += sourceSets.main.output + sourceSets.test.output
-        runtimeClasspath += sourceSets.main.output + sourceSets.test.output
-    }
-}
-
-configurations {
-    integrationTestImplementation.extendsFrom testImplementation
-    integrationTestRuntimeOnly.extendsFrom testRuntimeOnly
 }
 
 tasks.named('test', Test) {
