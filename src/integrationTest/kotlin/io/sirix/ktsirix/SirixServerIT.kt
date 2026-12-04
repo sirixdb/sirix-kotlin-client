@@ -529,11 +529,30 @@ class SirixServerIT {
                 DefaultObjectMapper.instance.readTree("""[{"A&B":"&amp;","text":"A&B &#65; &apos;"},{"A&B":"second"}]"""),
             )
             assertThat(store.findMany("""{"A&B":"&amp;"}""")).hasSize(1)
-            val key = requireNotNull(resource.readRecordPage(10).records.first().metadata.nodeKey)
+            val key =
+                requireNotNull(
+                    resource
+                        .readRecordPage(10)
+                        .records
+                        .first()
+                        .metadata.nodeKey,
+                )
             store.updateByKey(key, """{"text":"A&B"}""")
-            assertThat(resource.readTree().get(0).get("text").asText()).isEqualTo("A&B")
+            assertThat(
+                resource
+                    .readTree()
+                    .get(0)
+                    .get("text")
+                    .asText(),
+            ).isEqualTo("A&B")
             store.updateMany("""{"A&B":"second"}""", """{"A&B":"updated &amp;"}""")
-            assertThat(resource.readTree().get(1).get("A&B").asText()).isEqualTo("updated &amp;")
+            assertThat(
+                resource
+                    .readTree()
+                    .get(1)
+                    .get("A&B")
+                    .asText(),
+            ).isEqualTo("updated &amp;")
             store.deleteFieldsByKey(key, listOf("A&B"))
             assertThat(resource.readTree().get(0).has("A&B")).isFalse()
             store.deleteFields("""{"A&B":"updated &amp;"}""", listOf("A&B"))

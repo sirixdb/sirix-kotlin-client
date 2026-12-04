@@ -971,7 +971,13 @@ class WireContractTest {
                 server.enqueue(json(MULTI_REVISION_BODY))
                 val revisions = resource().readRevisions(from, to)
                 assertThat(revisions.map { it.revisionNumber }).isEqualTo(listOf(1, 2))
-                assertThat(revisions[1].revision!!.get(1).get("a").asInt()).isEqualTo(99)
+                assertThat(
+                    revisions[1]
+                        .revision!!
+                        .get(1)
+                        .get("a")
+                        .asInt(),
+                ).isEqualTo(99)
                 if (from.revisionTimestamp != null) nextRequest()
                 if (to.revisionTimestamp != null) nextRequest()
                 val read = nextRequest().url
@@ -1208,7 +1214,13 @@ class WireContractTest {
                         }
                     }
                 remote.start()
-                val host = remote.url("/").newBuilder().host("mutation.test").build().toString()
+                val host =
+                    remote
+                        .url("/")
+                        .newBuilder()
+                        .host("mutation.test")
+                        .build()
+                        .toString()
                 val api: ApiClient = SyncClient(host, retryingHttp())
                 val sirix = Sirix(api, AuthenticationManager.anonymous())
                 assertThrows(IOException::class.java) { action(sirix, api) }
@@ -1337,7 +1349,10 @@ class WireContractTest {
                             retryingHttp()
                                 .newBuilder()
                                 .authenticator { _, response ->
-                                    response.request.newBuilder().header("Authorization", "Bearer renewed").build()
+                                    response.request
+                                        .newBuilder()
+                                        .header("Authorization", "Bearer renewed")
+                                        .build()
                                 }.build()
                         val api = SyncClient(remote.url("/").toString(), http)
                         val sirix = Sirix(api, AuthenticationManager.anonymous())
@@ -1361,15 +1376,29 @@ class WireContractTest {
                 listOf(
                     MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build(),
                     MockResponse.Builder().code(408).build(),
-                    MockResponse.Builder().code(503).addHeader("Retry-After", "0").build(),
-                    MockResponse.Builder().code(307).addHeader("Location", "/$DB/$RES").build(),
+                    MockResponse
+                        .Builder()
+                        .code(503)
+                        .addHeader("Retry-After", "0")
+                        .build(),
+                    MockResponse
+                        .Builder()
+                        .code(307)
+                        .addHeader("Location", "/$DB/$RES")
+                        .build(),
                 )
             for (response in responses) {
                 MockWebServer().use { remote ->
                     remote.start()
                     remote.enqueue(response)
                     remote.enqueue(json("[]"))
-                    val host = remote.url("/").newBuilder().host("mutation.test").build().toString()
+                    val host =
+                        remote
+                            .url("/")
+                            .newBuilder()
+                            .host("mutation.test")
+                            .build()
+                            .toString()
                     val sirix = Sirix.connectAnonymously(host, retryingHttp())
                     assertThat(sirix.database(DB, DbType.JSON).getResource(RES).read()).isEqualTo("[]")
                     assertThat(remote.requestCount).isEqualTo(2)
@@ -1490,8 +1519,13 @@ class WireContractTest {
                 val request =
                     Request
                         .Builder()
-                        .url(remote.url("/control").newBuilder().host("revert.test").build())
-                        .post("{}".toRequestBody("application/json".toMediaType()))
+                        .url(
+                            remote
+                                .url("/control")
+                                .newBuilder()
+                                .host("revert.test")
+                                .build(),
+                        ).post("{}".toRequestBody("application/json".toMediaType()))
                         .build()
                 http.newCall(request).execute().use { assertThat(it.code).isEqualTo(200) }
                 assertThat(remote.requestCount).isEqualTo(2)
@@ -1502,7 +1536,13 @@ class WireContractTest {
                         remote.start()
                         remote.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build())
                         remote.enqueue(json("""{"revision":4,"previousHead":3}"""))
-                        val host = remote.url("/").newBuilder().host("revert.test").build().toString()
+                        val host =
+                            remote
+                                .url("/")
+                                .newBuilder()
+                                .host("revert.test")
+                                .build()
+                                .toString()
                         val api: ApiClient = SyncClient(host, http)
                         val resource = Sirix(api, AuthenticationManager.anonymous()).database(DB, type).getResource(RES)
                         assertThrows(IOException::class.java) {
