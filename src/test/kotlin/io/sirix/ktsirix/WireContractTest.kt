@@ -899,6 +899,92 @@ class WireContractTest {
         }
 
         @Test
+        @DisplayName("KC-RES-10: a one-revision numeric range preserves every document shape")
+        fun singleRevisionRanges() {
+            val documents =
+                listOf(
+                    """{"a":1}""",
+                    """[{"a":1}]""",
+                    "42",
+                    "null",
+                    """{"sirix":[{"revisionNumber":99,"revision":{"a":"document data"}}],"revisionNumber":88}""",
+                )
+            for (document in documents) {
+                server.enqueue(json(document))
+                val revisions = resource().readRevisions(Revision.of(1), Revision.of(1))
+                assertThat(revisions).isEqualTo(listOf(RevisionData(1, revision = MAPPER.readTree(document))))
+                val request = nextRequest()
+                assertThat(request.url.queryParameter("start-revision")).isEqualTo("1")
+                assertThat(request.url.queryParameter("end-revision")).isEqualTo("1")
+            }
+        }
+
+        @Test
+        @DisplayName("KC-RES-10: timestamp ranges use server coordinates to identify a single revision")
+        fun timestampRangesResolveToSingleRevision() {
+            val first = Instant.parse("2024-01-09T15:30:01Z")
+            val last = first.plusSeconds(5)
+            val document = """{"sirix":[{"revisionNumber":99,"revision":null}],"a":1}"""
+            for (to in listOf(first, last)) {
+                server.enqueue(json("""{"rest":[2]}"""))
+                if (to != first) server.enqueue(json("""{"rest":[2]}"""))
+                server.enqueue(json(document))
+                val revisions = resource().readRevisions(Revision.at(first), Revision.at(to))
+                assertThat(revisions).isEqualTo(listOf(RevisionData(2, revision = MAPPER.readTree(document))))
+                val startQuery = nextRequest().url
+                assertThat(startQuery.queryParameter("revision-timestamp")).isEqualTo(first.toString())
+                assertThat(startQuery.queryParameter("query")).isEqualTo("sdb:revision(\$\$)")
+                if (to != first) {
+                    val endQuery = nextRequest().url
+                    assertThat(endQuery.queryParameter("revision-timestamp")).isEqualTo(to.toString())
+                    assertThat(endQuery.queryParameter("query")).isEqualTo("sdb:revision(\$\$)")
+                }
+                val read = nextRequest().url
+                assertThat(read.queryParameter("start-revision")).isEqualTo("2")
+                assertThat(read.queryParameter("end-revision")).isEqualTo("2")
+                assertThat(read.queryParameter("query")).isNull()
+            }
+        }
+
+        @Test
+        @DisplayName("KC-RES-10: timestamp and mixed-selector ranges retain multiple revisions")
+        fun resolvedMultiRevisionRanges() {
+            val first = Instant.parse("2024-01-09T15:30:00Z")
+            val last = Instant.parse(TIMESTAMP)
+            val ranges =
+                listOf(
+                    Revision.at(first) to Revision.at(last),
+                    Revision.of(1) to Revision.at(last),
+                    Revision.at(first) to Revision.of(2),
+                )
+            for ((from, to) in ranges) {
+                if (from.revisionTimestamp != null) server.enqueue(json("""{"rest":[1]}"""))
+                if (to.revisionTimestamp != null) server.enqueue(json("""{"rest":[2]}"""))
+                server.enqueue(json(MULTI_REVISION_BODY))
+                val revisions = resource().readRevisions(from, to)
+                assertThat(revisions.map { it.revisionNumber }).isEqualTo(listOf(1, 2))
+                assertThat(revisions[1].revision!!.get(1).get("a").asInt()).isEqualTo(99)
+                if (from.revisionTimestamp != null) nextRequest()
+                if (to.revisionTimestamp != null) nextRequest()
+                val read = nextRequest().url
+                assertThat(read.queryParameter("start-revision")).isEqualTo("1")
+                assertThat(read.queryParameter("end-revision")).isEqualTo("2")
+            }
+        }
+
+        @Test
+        @DisplayName("KC-RES-10: revision ranges reject ambiguous selectors and invalid coordinates")
+        fun invalidRevisionRanges() {
+            assertThrows(IllegalArgumentException::class.java) { resource().readRevisions(Revision(), Revision.of(1)) }
+            assertThrows(IllegalArgumentException::class.java) {
+                resource().readRevisions(Revision(1, Instant.parse(TIMESTAMP)), Revision.of(1))
+            }
+            assertThrows(IllegalArgumentException::class.java) { resource().readRevisions(Revision.of(0), Revision.of(0)) }
+            assertThrows(IllegalArgumentException::class.java) { resource().readRevisions(Revision.of(2), Revision.of(1)) }
+            assertThat(server.requestCount).isEqualTo(0)
+        }
+
+        @Test
         @DisplayName("KC-TYP-05: a fused member's value is a bare array of child nodes")
         fun metadataTree() {
             server.enqueue(json(METADATA_BODY))
@@ -1468,6 +1554,36 @@ class WireContractTest {
             assertThat(replace.type).isEqualTo(DataType.JSON_FRAGMENT)
             // The server sends the fragment as a JSON string, not as inline JSON.
             assertThat(replace.data!!.asText()).isEqualTo("[1,2]")
+        }
+
+        @Test
+        @DisplayName("KC-DIF-03: name-only, value-only and combined updates decode independently")
+        fun diffPartialUpdates() {
+            val body =
+                """{"database":"$DB","resource":"$RES","old-revision":1,"new-revision":2,"diffs":[
+                    {"update":{"nodeKey":3,"name":"renamed"}},
+                    {"update":{"nodeKey":4,"type":"number","value":2}},
+                    {"update":{"nodeKey":5,"name":"title","type":"string","value":"new"}}]}"""
+            val calls: List<() -> Diff> =
+                listOf(
+                    { resource().diff(1, 2) },
+                    { client().diff(DB, RES, 1, 2, DiffOptions(), null) },
+                )
+            for (call in calls) {
+                server.enqueue(json(body))
+                val updates = call().diffs.map { requireNotNull(it.update) }
+                assertThat(updates[0].nodeKey).isEqualTo(3L)
+                assertThat(updates[0].name).isEqualTo("renamed")
+                assertThat(updates[0].type).isNull()
+                assertThat(updates[0].value).isNull()
+                assertThat(updates[1].name).isNull()
+                assertThat(updates[1].type).isEqualTo(DataType.NUMBER)
+                assertThat(updates[1].value!!.asInt()).isEqualTo(2)
+                assertThat(updates[2].name).isEqualTo("title")
+                assertThat(updates[2].type).isEqualTo(DataType.STRING)
+                assertThat(updates[2].value!!.asText()).isEqualTo("new")
+                nextRequest()
+            }
         }
 
         @Test
@@ -2050,12 +2166,39 @@ class WireContractTest {
         @Test
         @DisplayName("KC-STO-03: a record query decodes the rest envelope, and no body is an empty result")
         fun recordQueriesDecode() {
-            server.enqueue(json("""{"rest":[{"a":1},{"a":2}]}"""))
-            assertThat(store().findMany("""{"a":1}""").map { it.get("a").asInt() }).isEqualTo(listOf(1, 2))
+            server.enqueue(
+                json(
+                    """{"rest":[
+                        {"revisionNumber":1,"revisionTimestamp":"$TIMESTAMP","revision":{"a":1}},
+                        {"revisionNumber":1,"revisionTimestamp":"$TIMESTAMP","revision":{"a":2}}]}""",
+                ),
+            )
+            assertThat(store().findMany("{}").map { it.get("a").asInt() }).isEqualTo(listOf(1, 2))
             assertThat(nextRequest().url.queryParameter("query")!!).contains("local:q(")
 
             server.enqueue(MockResponse.Builder().code(200).build())
             assertThat(store().findMany("""{"a":1}""")).isEmpty()
+            nextRequest()
+        }
+
+        @Test
+        @DisplayName("KC-STO-04: findMany unwraps only the stored-result wrapper")
+        fun storedQueryRecordsUnwrapOnce() {
+            val record = """{"a":1,"revision":{"nested":true},"revisionNumber":99,"sirix":[1]}"""
+            val body = """{"rest":[{"revisionNumber":2,"revisionTimestamp":"$TIMESTAMP","revision":$record}]}"""
+            server.enqueue(json(body))
+            assertThat(store().findMany("""{"a":1}"""))
+                .isEqualTo(listOf(MAPPER.readTree(record)))
+            nextRequest()
+
+            server.enqueue(json(body))
+            assertThat(sirix().queryResult("jn:doc('$DB','$RES')"))
+                .isEqualTo(MAPPER.readTree(body).get("rest").toList())
+            nextRequest()
+
+            server.enqueue(json("""{"rest":[$record,1,null]}"""))
+            assertThat(sirix().queryResult("($record,1,null)"))
+                .isEqualTo(MAPPER.readTree("""[$record,1,null]""").toList())
             nextRequest()
         }
 
@@ -2155,8 +2298,9 @@ class WireContractTest {
         @DisplayName("KC-STO-04: findMany uses the selected revision context and nested root")
         fun findManyUsesRevisionContext() {
             for (revision in listOf(Revision.of(1), Revision.at(Instant.parse(TIMESTAMP)))) {
-                server.enqueue(json("""{"rest":[{"a":1}]}"""))
-                assertThat(store(root = ".records").findMany("""{"a":1}""", revision)).hasSize(1)
+                server.enqueue(json("""{"rest":[{"revisionNumber":1,"revisionTimestamp":"$TIMESTAMP","revision":{"a":1}}]}"""))
+                assertThat(store(root = ".records").findMany("""{"a":1}""", revision))
+                    .isEqualTo(listOf(MAPPER.readTree("""{"a":1}""")))
                 val url = nextRequest().url
                 assertThat(url.queryParameter("query")!!).contains("for \$i in \$\$.records where")
                 assertThat(url.queryParameter("query")!!).doesNotContain("jn:doc(")

@@ -137,3 +137,55 @@ The focused success-path tests also passed for every body representation.
 JUnit evidence is under `build/test-results/test` and the HTML report under
 `build/reports/tests/test`. No full test/lint suite, live SirixDB run, release
 publication or timed benchmark ran in this round.
+
+## Follow-up review: stored records, diff updates and revision ranges
+
+R18 is fixed at JsonStore's record-decoding boundary: only findMany removes the
+stored-result revision wrapper, once. Generic query results and history helpers
+retain their shapes. The old plain-record fixtures have been replaced with the
+upstream serializer's revision wrappers, including record fields whose names
+look like transport metadata.
+
+R19 makes the update type optional, matching the serializer's independent name
+and scalar-value changes. The regression decodes name-only, value-only and
+combined operations through both Resource and SyncClient.
+
+R20 determines single versus multiple revision results from resolved bounds.
+Numeric bounds require no extra queries; timestamp bounds are resolved through
+`sdb:revision($$)` in the requested server context, then fetched as a pinned
+numeric range. The regression includes equal numeric bounds, equal/distinct
+timestamps selecting one revision, mixed selectors, multi-revision ranges,
+scalar/null/array/object documents and a document containing a compatible sirix
+field. Invalid selectors/ranges are rejected. The generic read path is retained.
+
+Independent serializer and context-resolution sources are linked next to the
+requirements in CONTRACT.md. The new live-server single-range scenario and the
+existing findMany live expectation remain pending the outer integration phase.
+The focused check compiles those integration scenarios and runs the changed
+contract scenarios and their immediate caller tests. It does not publish a
+release, run a timed benchmark, or run the full repository test/lint suites.
+
+R18–R20 result (2026-12-04): all 23 selected contract tests passed,
+with 0 failures, 0 errors and 0 skips. Integration-test Kotlin
+compilation also passed. This includes the corrected stored-result fixtures,
+one-level record unwrapping with generic results preserved, partial diff
+updates, numeric/timestamp/mixed revision ranges and envelope-like user data.
+
+```bash
+./gradlew --no-daemon compileIntegrationTestKotlin test \
+  --tests '*WireContractTest$Versioning.diff*' \
+  --tests '*WireContractTest$ResourceEndpoints.*Revision*' \
+  --tests '*WireContractTest$ResourceEndpoints.readTimestampRange' \
+  --tests '*WireContractTest$StoreOperations.recordQueriesDecode' \
+  --tests '*WireContractTest$StoreOperations.storedQueryRecordsUnwrapOnce' \
+  --tests '*WireContractTest$StoreOperations.revisionQueriesDecode' \
+  --tests '*WireContractTest$Store.findManyUsesRevisionContext' \
+  --tests '*WireContractTest$Store.historyHelpersDecode' \
+  --tests '*WireContractTest$Server.queryResult*' \
+  --tests '*WireContractTest$TypeMapping.diffValueTypes' \
+  --tests '*WireContractTest$Plumbing.emptyBodyWhereOneIsRequired'
+```
+
+JUnit evidence is under `build/test-results/test` and the HTML report under
+`build/reports/tests/test`. The live SirixDB scenarios have been compiled but
+not executed in this round; publication remains outstanding.

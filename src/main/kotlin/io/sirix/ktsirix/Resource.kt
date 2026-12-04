@@ -56,8 +56,7 @@ public class Resource(
      * response body (KC-RES-04).
      *
      * Revision selection is mutually exclusive: give [revision] for one
-     * revision, or [revisionRange] for a range, which wraps the body in the
-     * multi-revision envelope (KC-RES-10).
+     * revision, or [revisionRange] for a range (KC-RES-10).
      *
      * @param nextTopLevelNodes page size for the paginated top-level-record
      *   serialization.
@@ -192,10 +191,28 @@ public class Resource(
         from: Revision,
         to: Revision,
     ): List<RevisionData> {
+        val firstRevision = resolveRevision(from)
+        val lastRevision = if (from == to) firstRevision else resolveRevision(to)
+        require(firstRevision >= 1 && lastRevision >= firstRevision) { "Expected 1 <= first revision <= last revision" }
         val body =
-            read(revisionRange = from to to)
+            read(revisionRange = Revision.of(firstRevision) to Revision.of(lastRevision))
                 ?: throw SirixResponseDecodingException("The SirixDB read of '$dbName/$resourceName' returned an empty body", null, null)
-        return mapper.readValue(body, MultiRevisionEnvelope::class.java).revisions
+        return if (firstRevision == lastRevision) {
+            listOf(RevisionData(firstRevision, revision = mapper.readTree(body)))
+        } else {
+            mapper.readValue(body, MultiRevisionEnvelope::class.java).revisions
+        }
+    }
+
+    private fun resolveRevision(revision: Revision): Int {
+        require((revision.revisionNumber != null) != (revision.revisionTimestamp != null)) {
+            "A revision selector must contain exactly one number or timestamp"
+        }
+        revision.revisionNumber?.let { return it }
+        val body =
+            query("sdb:revision(${'$'}${'$'})", revision = revision)
+                ?: throw SirixResponseDecodingException("The SirixDB revision query returned an empty body", null, null)
+        return mapper.readValue(body, QueryResult::class.java).rest.single().intValue()
     }
 
     /**

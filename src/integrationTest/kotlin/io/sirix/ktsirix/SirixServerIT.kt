@@ -411,6 +411,27 @@ class SirixServerIT {
         assertThat(revisions[1].revision!!.size()).isEqualTo(5)
     }
 
+    @Test
+    @DisplayName("KC-RES-10: one-revision ranges preserve documents containing envelope-like fields")
+    fun singleRevisionRanges() {
+        val resource = database.getResource("single_revision")
+        val document = """{"sirix":[{"revisionNumber":99,"revision":{"a":"user data"}}],"a":1}"""
+        resource.create(document)
+        val first = resource.history().single()
+        val ranges =
+            listOf(
+                Revision.of(1) to Revision.of(1),
+                Revision.at(first.revisionTimestamp) to Revision.at(first.revisionTimestamp),
+                Revision.at(first.revisionTimestamp) to Revision.at(first.revisionTimestamp.plusSeconds(1)),
+            )
+        for ((from, to) in ranges) {
+            val revisions = resource.readRevisions(from, to)
+            assertThat(revisions).hasSize(1)
+            assertThat(revisions.single().revisionNumber).isEqualTo(1)
+            assertThat(revisions.single().revision).isEqualTo(DefaultObjectMapper.instance.readTree(document))
+        }
+    }
+
     // --------------------------------------------------------- xml, bulk ---
 
     @Test

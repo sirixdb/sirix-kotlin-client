@@ -148,7 +148,7 @@ public data class DeleteDiff(
 /** A changed scalar value or object-member name. */
 public data class UpdateDiff(
     val nodeKey: Long,
-    val type: DataType,
+    val type: DataType? = null,
     val deweyID: String? = null,
     val depth: Int? = null,
     val name: String? = null,

@@ -240,7 +240,7 @@ public class JsonStore(
         revision: Revision?,
     ): List<JsonNode> {
         val body = readWithQuery(query, revision) ?: return emptyList()
-        return mapper.readValue(body, QueryResult::class.java).rest
+        return mapper.readValue(body, QueryResult::class.java).rest.map { it.required("revision") }
     }
 
     private fun queryRevisions(

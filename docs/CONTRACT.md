@@ -69,7 +69,7 @@ the path for reads, writes, deletes and `HEAD` alike.
 | **KC-RES-07** | `POST /{database}/{resource}` updates. `insert` is **required** for JSON (`400 "Insertion mode must be given."` otherwise) and is one of `asFirstChild`, `asLeftSibling`, `asRightSibling`. JSON has **no** `replace` mode (`400 "No enum constant …JsonInsertionMode.REPLACE"`); XML adds `replace` and defaults to it. |
 | **KC-RES-08** | Optimistic concurrency uses the **`If-Match`** request header (a request `ETag` header is the legacy form). It is required when the resource stores hashes and the target is not the document root. |
 | **KC-RES-09** | `DELETE /{database}/{resource}` removes the resource, or the `nodeId` subtree, under the same `If-Match` precondition. |
-| **KC-RES-10** | Selecting more than one revision wraps the body as `{"sirix":[{"revisionNumber":…,"revision":…}]}`. `revisionTimestamp` is **not** emitted inside that envelope, so it is optional on the client type. |
+| **KC-RES-10** | Selecting more than one revision wraps the body as `{"sirix":[{"revisionNumber":…,"revision":…}]}`. `revisionTimestamp` is **not** emitted inside that envelope, so it is optional on the client type. A range resolving to one revision returns the bare document. `readRevisions` resolves timestamp bounds through the server context, pins the resulting integer range, and wraps single-revision data with its resolved number; document field names never determine the response shape. |
 | **KC-RES-11** | A paginated read returns a bare array for the first page (`startNodeKey` absent or `0`) and `{"value":[…]}` once `startNodeKey` is greater than 0. Both shapes decode to a list of records. `readRecordPage` requests full metadata so `values()` preserves empty objects and arrays. |
 | **KC-RES-12** | `GET /{database}/{resource}?query=…` runs a resource-scoped query with `startResultSeqIndex`/`endResultSeqIndex`. |
 
@@ -87,7 +87,7 @@ XML database.
 | **KC-HIS-03** | History pagination is either `revisions=N` or `startRevision`+`endRevision` (both required together) — camelCase, unlike the hyphenated read-path revision parameters. |
 | **KC-DIF-01** | `GET /{database}/{resource}/diff` requires `first-revision` and `second-revision`, both **integers**, with `1 ≤ first < second`. `end-revision`, `first-revision-timestamp` and `end-revision-timestamp` are not diff parameters; sending them yields `400 "First and second revision must be specified."` |
 | **KC-DIF-02** | Optional diff parameters: `startNodeKey` (int64), `maxDepth` (int64), `include-data` (boolean). |
-| **KC-DIF-03** | The diff envelope is `{"database","resource","old-revision","new-revision","diffs":[…]}`; each entry holds exactly one of `insert`, `delete`, `update`, `replace`. |
+| **KC-DIF-03** | The diff envelope is `{"database","resource","old-revision","new-revision","diffs":[…]}`; each entry holds exactly one of `insert`, `delete`, `update`, `replace`. An `update` can carry `name` alone, `type` and `value` alone, or both name and value changes; `type` is optional for a rename. |
 | **KC-REV-01** | `POST /{database}/{resource}/revert` appends a whole-resource restoration for JSON or XML. Its JSON body requires positive `targetRevision`, with optional positive `expectedHead` and `message`. It returns 201 with `revision` and `previousHead`; stale heads return 409 and pruned targets 410. The revert body is one-shot: once transmission begins, OkHttp must not replay it after a lost response, retry response or redirect. Inspect history before an explicit retry. |
 | **KC-PS-01** | `GET /{database}/{resource}/pathSummary` takes an optional `revision` and returns `{"pathSummary":[{"nodeKey","path","references","level"}]}`. |
 
@@ -118,8 +118,19 @@ XML database.
 | **KC-STO-01** | Database names, resource names and JSON payloads interpolated into a JSONiq string literal are escaped by replacing `&` with `&amp;` before doubling `'`, preserving entity-like text and preventing a single quote from terminating the literal. |
 | **KC-STO-02** | `deleteFieldsByKey` and `deleteFields` iterate the field list they declare; neither references an undeclared variable. |
 | **KC-STO-03** | Each store operation uses the endpoint its effect requires: existence is `HEAD /{db}/{res}`, creation `PUT /{db}/{res}`, the store's history `GET /{db}/{res}/history`, a key lookup a `nodeId` read, a match query a `query` read, and every insert, update or delete an updating query on `POST /`. A read that answers no body, or a body without the `rest` envelope, is an empty result and not a failure — an updating query answers exactly that. |
-| **KC-STO-04** | `findMany` searches the selected revision, including timestamp selectors, using the resource context plus the configured root path. |
+| **KC-STO-04** | `findMany` searches the selected revision, including timestamp selectors, using the resource context plus the configured root path. Stored matches arrive inside revision-result wrappers; `findMany` removes exactly one wrapper to return each record. Generic query APIs preserve their original results. |
 | **KC-STO-05** | Both subtree-history helpers include the first state and subsequent value changes, excluding unchanged states even when `hashType=NONE` yields zero hashes. |
+
+The stored-result wrapper follows [JsonDBSerializer](https://github.com/sirixdb/sirix/blob/4bd039a7efa4e8ae5b22c83843afae1cced4a6ed/bundles/sirix-query/src/main/java/io/sirix/query/JsonDBSerializer.java#L140).
+Computed query values remain unwrapped by the serializer. The conditional name
+and value fields follow [JsonDiffSerializer](https://github.com/sirixdb/sirix/blob/4bd039a7efa4e8ae5b22c83843afae1cced4a6ed/bundles/sirix-core/src/main/java/io/sirix/diff/JsonDiffSerializer.java#L246).
+The single/multiple response distinction follows [JsonSerializer](https://github.com/sirixdb/sirix/blob/4bd039a7efa4e8ae5b22c83843afae1cced4a6ed/bundles/sirix-core/src/main/java/io/sirix/service/json/serialize/JsonSerializer.java#L750).
+Timestamp coordinates come from the server's selected query context via
+`sdb:revision($$)`, as implemented by [AbstractGetHandler](https://github.com/sirixdb/sirix/blob/4bd039a7efa4e8ae5b22c83843afae1cced4a6ed/bundles/sirix-rest-api/src/main/kotlin/io/sirix/rest/crud/AbstractGetHandler.kt#L71)
+and [GetRevision](https://github.com/sirixdb/sirix/blob/4bd039a7efa4e8ae5b22c83843afae1cced4a6ed/bundles/sirix-query/src/main/java/io/sirix/query/function/sdb/trx/GetRevision.java#L36).
+This avoids duplicating the server's timestamp-selection algorithm. The typed
+range helper may make up to two coordinate queries before fetching the pinned
+range; raw read and generic query methods keep their existing wire behavior.
 
 ## Requirement to test
 
@@ -156,7 +167,7 @@ those scenarios ran or exhaust every edge case.
 | KC-RES-07 | updatePathAndPrecondition, insertionModes, jsonHasNoReplaceMode, xmlAcceptsReplaceMode, updateCommitMetadata, updateWithoutPrecondition, clientLevelOptionalHeaders | updateWithPrecondition, commitMetadata |
 | KC-RES-08 | updateFetchesHash, updateWithoutHash | updateWithPrecondition, staleprecondition |
 | KC-RES-09 | deleteSubtree, deleteResource, deleteCoordinates, clientLevelOptionalHeaders | deletes |
-| KC-RES-10 | multiRevisionEnvelope, historyHelpersDecode | multiRevisionRead, storeHistoryHelpers |
+| KC-RES-10 | multiRevisionEnvelope, singleRevisionRanges, timestampRangesResolveToSingleRevision, resolvedMultiRevisionRanges, invalidRevisionRanges, historyHelpersDecode | multiRevisionRead, singleRevisionRanges, storeHistoryHelpers |
 | KC-RES-11 | paginatedShapes, recordPageCursor, recordPageValues, recordPageEdges, recordPageContainers | paginationAdvances, pagingVisitsEveryRecordOnce, pagingPreservesContainers |
 | KC-RES-12 | resourceScopedQuery, nestedRoot | — |
 | KC-HIS-01 | historyAcceptHeader | xmlHistory |
@@ -164,7 +175,7 @@ those scenarios ran or exhaust every edge case.
 | KC-HIS-03 | historyPagination, historyRangeNeedsBothBounds | history |
 | KC-DIF-01 | diffRevisionParameters, diffRevisionConstraint | diff |
 | KC-DIF-02 | diffOptionalParameters | diff |
-| KC-DIF-03 | diffEnvelope, diffOperationKinds | diff |
+| KC-DIF-03 | diffEnvelope, diffOperationKinds, diffPartialUpdates | diff |
 | KC-REV-01 | revertResource, revertFailures, revertDoesNotReplayAfterLostResponse, revertDoesNotReplayFollowUps | Pending compatible server image |
 | KC-PS-01 | pathSummary, pathSummaryWithoutRevision | pathSummary |
 | KC-ERR-01 | errorEnvelope, undecodableBody, errorWithoutAMessage | invalidQuery |
@@ -178,7 +189,7 @@ those scenarios ran or exhaust every edge case.
 | KC-STO-01 | fieldListIsEscaped, quotesAreEscaped, namesAreEscaped, literalEscaping, ampersandsAreEscaped, insertGoesThroughQueryEndpoint, subtreeRevisionQueryIsComplete | quoteRoundTrip, quotedNames, ampersandRoundTrip |
 | KC-STO-02 | deleteFieldsUsesDeclaredVariable, deleteFieldsByQueryUsesDeclaredVariable | deleteFields |
 | KC-STO-03 | storeOperationsReturnTheServerBody, storeDoesNotExist, endpoints, updatingQueries, upsertSelectsItsOwnFunction, recordQueriesDecode, revisionQueriesDecode | — |
-| KC-STO-04 | findManyUsesRevisionContext | findManyAtRevision |
+| KC-STO-04 | findManyUsesRevisionContext, storedQueryRecordsUnwrapOnce, recordQueriesDecode | findManyAtRevision |
 | KC-STO-05 | — | subtreeHistoryWithAndWithoutHashes |
 
 ---
