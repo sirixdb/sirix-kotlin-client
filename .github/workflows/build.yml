@@ -44,7 +44,9 @@ jobs:
         run: ./gradlew --no-daemon ktlintCheck
 
       - name: Build and contract tests
-        run: ./gradlew --no-daemon build
+        env:
+          EXPECTED_TEST_JAVA_VERSION: ${{ matrix.java }}
+        run: ./gradlew --no-daemon -PtestJavaVersion=${{ matrix.java }} build
 
       - name: Upload test reports
         if: always()

@@ -70,6 +70,12 @@ dependencies {
     pitest libs.pitest.junit5
 }
 
+tasks.withType(Test).configureEach {
+    javaLauncher = javaToolchains.launcherFor {
+        languageVersion = JavaLanguageVersion.of(providers.gradleProperty('testJavaVersion').getOrElse('21').toInteger())
+    }
+}
+
 tasks.named('test', Test) {
     useJUnitPlatform()
     testLogging {

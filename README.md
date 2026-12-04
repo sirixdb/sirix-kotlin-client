@@ -123,7 +123,10 @@ SIRIX_IT_URL=http://localhost:9443 ./gradlew integrationTest
 Add `SIRIX_IT_USER` and `SIRIX_IT_PASSWORD` to exercise the authenticated path
 against a Keycloak-backed server instead.
 
-CI runs the contract suite on JDK 21 and 25, the integration suite against the
+CI passes `-PtestJavaVersion=21` or `25` to run the contract suite on each
+selected JDK, while compilation still targets Java 21. `BuildRuntimeTest` checks
+the actual test runtime and the library class-file version. CI runs the
+integration suite against the
 server image the contract was measured against (pinned by digest), and the same
 integration suite against `sirixdb/sirix:latest` as an advisory drift watch — so
 the next time the REST API moves, a build says so.

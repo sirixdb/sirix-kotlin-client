@@ -87,7 +87,7 @@ XML database.
 | **KC-DIF-01** | `GET /{database}/{resource}/diff` requires `first-revision` and `second-revision`, both **integers**, with `1 ≤ first < second`. `end-revision`, `first-revision-timestamp` and `end-revision-timestamp` are not diff parameters; sending them yields `400 "First and second revision must be specified."` |
 | **KC-DIF-02** | Optional diff parameters: `startNodeKey` (int64), `maxDepth` (int64), `include-data` (boolean). |
 | **KC-DIF-03** | The diff envelope is `{"database","resource","old-revision","new-revision","diffs":[…]}`; each entry holds exactly one of `insert`, `delete`, `update`, `replace`. |
-| **KC-REV-01** | `POST /{database}/{resource}/revert` appends a whole-resource restoration for JSON or XML. Its JSON body requires positive `targetRevision`, with optional positive `expectedHead` and `message`. It returns 201 with `revision` and `previousHead`; stale heads return 409 and pruned targets 410. No automatic retry is performed. |
+| **KC-REV-01** | `POST /{database}/{resource}/revert` appends a whole-resource restoration for JSON or XML. Its JSON body requires positive `targetRevision`, with optional positive `expectedHead` and `message`. It returns 201 with `revision` and `previousHead`; stale heads return 409 and pruned targets 410. The revert body is one-shot: once transmission begins, OkHttp must not replay it after a lost response, retry response or redirect. Inspect history before an explicit retry. |
 | **KC-PS-01** | `GET /{database}/{resource}/pathSummary` takes an optional `revision` and returns `{"pathSummary":[{"nodeKey","path","references","level"}]}`. |
 
 ## 6. Errors
@@ -163,7 +163,7 @@ those scenarios ran or exhaust every edge case.
 | KC-DIF-01 | diffRevisionParameters, diffRevisionConstraint | diff |
 | KC-DIF-02 | diffOptionalParameters | diff |
 | KC-DIF-03 | diffEnvelope, diffOperationKinds | diff |
-| KC-REV-01 | revertResource, revertFailures | Pending compatible server image |
+| KC-REV-01 | revertResource, revertFailures, revertDoesNotReplayAfterLostResponse, revertDoesNotReplayFollowUps | Pending compatible server image |
 | KC-PS-01 | pathSummary, pathSummaryWithoutRevision | pathSummary |
 | KC-ERR-01 | errorEnvelope, undecodableBody, errorWithoutAMessage | invalidQuery |
 | KC-ERR-02 | statusTypes | unknownNodeKey |

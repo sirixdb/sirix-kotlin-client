@@ -15,13 +15,19 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
+import mockwebserver3.SocketEffect
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import java.io.IOException
+import java.net.InetAddress
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 
@@ -1117,6 +1123,76 @@ class WireContractTest {
                 val failure = assertThrows(SirixHttpClientException::class.java) { resource().revert(1, expectedHead = 2) }
                 assertThat(failure.statusCode).isEqualTo(status)
                 nextRequest()
+            }
+        }
+
+        @Test
+        @DisplayName("KC-REV-01: an ambiguous lost response never replays a restoration")
+        fun revertDoesNotReplayAfterLostResponse() {
+            val http =
+                HTTP
+                    .newBuilder()
+                    .dns { List(2) { InetAddress.getLoopbackAddress() } }
+                    .fastFallback(false)
+                    .build()
+            MockWebServer().use { remote ->
+                remote.start()
+                remote.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build())
+                remote.enqueue(json("""{"revision":4,"previousHead":3}"""))
+                val request =
+                    Request
+                        .Builder()
+                        .url(remote.url("/control").newBuilder().host("revert.test").build())
+                        .post("{}".toRequestBody("application/json".toMediaType()))
+                        .build()
+                http.newCall(request).execute().use { assertThat(it.code).isEqualTo(200) }
+                assertThat(remote.requestCount).isEqualTo(2)
+            }
+            for (expectedHead in listOf(null, 2)) {
+                for (type in listOf(DbType.JSON, DbType.XML)) {
+                    MockWebServer().use { remote ->
+                        remote.start()
+                        remote.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build())
+                        remote.enqueue(json("""{"revision":4,"previousHead":3}"""))
+                        val host = remote.url("/").newBuilder().host("revert.test").build().toString()
+                        val api: ApiClient = SyncClient(host, http)
+                        val resource = Sirix(api, AuthenticationManager.anonymous()).database(DB, type).getResource(RES)
+                        assertThrows(IOException::class.java) {
+                            if (type == DbType.JSON) {
+                                api.revert(DB, RES, 1, expectedHead, "restore", null)
+                            } else {
+                                resource.revert(1, expectedHead, "restore")
+                            }
+                        }
+                        assertThat(remote.requestCount).isEqualTo(1)
+                        val sent = remote.takeRequest(2, TimeUnit.SECONDS) ?: error("Revert was not sent")
+                        assertThat(sent.url.encodedPath).isEqualTo("/$DB/$RES/revert")
+                        assertThat(sent.queryBody().get("targetRevision").asInt()).isEqualTo(1)
+                    }
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("KC-REV-01: retry responses and redirects never replay a restoration")
+        fun revertDoesNotReplayFollowUps() {
+            for (status in listOf(408, 503, 307, 308)) {
+                MockWebServer().use { remote ->
+                    remote.start()
+                    remote.enqueue(
+                        MockResponse
+                            .Builder()
+                            .code(status)
+                            .addHeader("Retry-After", "0")
+                            .addHeader("Location", remote.url("/redirected-revert"))
+                            .build(),
+                    )
+                    remote.enqueue(json("""{"revision":4,"previousHead":3}"""))
+                    val api = SyncClient(remote.url("/").toString(), HTTP)
+                    val failure = assertThrows(SirixHttpClientException::class.java) { api.revert(DB, RES, 1, null, null, null) }
+                    assertThat(failure.statusCode).isEqualTo(status)
+                    assertThat(remote.requestCount).isEqualTo(1)
+                }
             }
         }
 

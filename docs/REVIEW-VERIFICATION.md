@@ -42,3 +42,51 @@ Focused command (2026-12-04):
 The local JUnit XML and HTML reports are under `build/test-results/test` and
 `build/reports/tests/test`. No complete repository test or lint suite ran in
 this review phase.
+
+## Follow-up review: replay and Gradle execution
+
+The existing integration-test policy already disables up-to-date and build-cache
+reuse. The source-scanning checker remains removed, and the requirement table
+is still documentation only. PIT remains a non-blocking optional target.
+
+Revert now marks its JSON body one-shot. The regression exercises both direct
+and Resource callers, with and without expectedHead, and verifies that the
+same transport can replay an ordinary body on an eligible retry route. It also
+checks 408/503 responses and 307/308 redirects. JDK selection is now explicit
+through `-PtestJavaVersion`; CI supplies the matrix value and checks the actual
+JVM independently, while class-file major version 65 proves Java 21 output.
+
+Focused verification for this follow-up runs those scenarios on JDK 21 and 25.
+A temporary probe substitutes only the integration task's test classes, keeping
+its actual execution and caching policy. It requests a local HTTP endpoint,
+then observes changed live state at the same URL on a second invocation, and
+runs again after deleting outputs with the build cache enabled. This verifies
+task behavior without claiming a run against SirixDB. Results are recorded
+under `build/review-verification`; live SirixDB and publication work above remain
+pending.
+
+Follow-up result (2026-12-04): all six selected tests passed on each of JDK 21
+and 25, with zero failures, errors or skips. This includes the successful revert
+path, validation/error path, ambiguous lost response, retry/redirect responses,
+actual runtime and Java 21 class-file target.
+
+The integration task probe made exactly three HTTP requests across three
+invocations with the same URL: 200 passed, changed live state (503) failed as
+expected, then 200 passed after deleting outputs with `--build-cache` enabled.
+The final invocation executed the probe rather than restoring the previous
+result. This confirms fresh task execution; it does not establish server API
+compatibility. The unchanged R6 and R10 source fixes were retained.
+
+`actionlint -shellcheck= .github/workflows/build.yml` passed workflow structure
+and expressions. Default actionlint additionally reported existing ShellCheck
+SC2016 informational findings in the unchanged drift-watch prose; the focused
+check excluded that unrelated shell scan. The outer lint gate remains the
+authoritative check.
+
+Reproduction harness and logs are under `build/review-verification/check.py`,
+`jdk-21.log`, `jdk-25.log`, `integration-first.log`,
+`integration-live-state-changed.log`, `integration-outputs-deleted.log` and
+`result.json` in that directory. The harness changes only the integration task's
+probe classpath/test selection, leaving its cache and up-to-date policy intact.
+No release, full repository suite, live SirixDB run or timed benchmark ran in
+this follow-up.

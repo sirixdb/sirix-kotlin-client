@@ -6,6 +6,7 @@ import io.sirix.ktsirix.util.DefaultObjectMapper
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -13,6 +14,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.BufferedSink
 
 /**
  * The blocking [ApiClient], built on OkHttp.
@@ -361,11 +363,24 @@ public class SyncClient(
                 expectedHead?.let { put("expectedHead", it) }
                 message?.let { put("message", it) }
             }
+        val requestBody = jsonBody(body)
         val request =
             Request
                 .Builder()
                 .url(resourceUrl(dbName, resourceName).newBuilder().addPathSegment("revert").build())
-                .post(jsonBody(body))
+                .post(
+                    object : RequestBody() {
+                        override fun contentType(): MediaType? = requestBody.contentType()
+
+                        override fun contentLength(): Long = requestBody.contentLength()
+
+                        override fun isOneShot(): Boolean = true
+
+                        override fun writeTo(sink: BufferedSink) {
+                            requestBody.writeTo(sink)
+                        }
+                    },
+                )
                 .header(ACCEPT, JSON_MEDIA_TYPE)
                 .authorize(accessToken)
                 .build()
